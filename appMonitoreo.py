@@ -542,8 +542,8 @@ CLOUDINARY_CONFIG = os.path.join(CARPETA_PROCESADOS, "cloudinary_config.json")  
 BUNNY_CONFIG = os.path.join(CARPETA_PROCESADOS, "bunny_config.json")  # Configuración de Bunny.net Storage
 CACHE_ESCANEO = os.path.join(CARPETA_PROCESADOS, "cache_escaneo.json")  # Caché de archivos escaneados
 CLIENTES_CONFIG = str(_DIR_SCRIPT / "clientes_config.json")
-# v5.9 Intrant: un solo cliente. Evita reaparición de EDESUR/MINERD/Presidencia y correos ajenos.
-APP_VERSION = "5.9"
+# v6.0 Intrant: un solo cliente. Evita reaparición de EDESUR/MINERD/Presidencia y correos ajenos.
+APP_VERSION = "6.0"
 MODO_SOLO_INTRANT = True
 CLIENTE_ID_UNICO = "intrant"
 TERMINOS_INTRANT_CANONICOS = (
@@ -553,6 +553,7 @@ TERMINOS_INTRANT_CANONICOS = (
     "digesett",
     "erredevial",
     "motoristas",
+    "juan manuel mendez",
 )
 
 # Variantes ASR / errores frecuentes → término canónico (reportes y envíos)
@@ -1299,12 +1300,23 @@ def revisar_estado_canales_intrant(reparar=True):
             False,
         )
         r2 = cliente.get("r2") or {}
+        r2_cfg_on = r2.get("enabled") is not False
+        r2_env_ok = bool(r2_storage is not None and r2_storage.r2_ready())
+        miss_r2 = []
+        try:
+            if r2_storage is not None:
+                miss_r2 = r2_storage.r2_missing_env_vars()
+        except Exception:
+            miss_r2 = []
         _add(
             "r2",
             "Cloudflare R2",
-            bool(r2.get("enabled")),
-            f"folder={r2.get('folder') or '—'}",
-            False,
+            bool(r2_cfg_on and r2_env_ok),
+            (
+                f"folder={r2.get('folder') or 'video_analyzer_clips'} · "
+                + ("env OK" if r2_env_ok else f"FALTA .env: {', '.join(miss_r2) or 'R2_*'}")
+            ),
+            True,
         )
         wh = cliente.get("webhook") or {}
         wh_ok = bool(wh.get("enabled") and (wh.get("url") or "").strip())
@@ -1370,6 +1382,181 @@ def revisar_estado_canales_intrant(reparar=True):
     }
 
 
+def verificar_servicios_y_endpoints_ready(cliente=None):
+    """
+    Al iniciar sesión: recarga .env y prueba endpoints/servicios reales.
+    Devuelve {items:[{id,label,ready,detalle,critico}], resumen, ok_criticos}.
+    """
+    func_name = "verificar_servicios_y_endpoints_ready"
+    items = []
+
+    def _add(cid, label, ready, detalle, critico=True):
+        items.append({
+            "id": cid,
+            "label": label,
+            "ready": bool(ready),
+            "detalle": (detalle or "")[:220],
+            "critico": bool(critico),
+        })
+
+    # Recargar .env para no quedarse con proceso viejo (ej. R2_ENDPOINT agregado después)
+    try:
+        from dotenv import load_dotenv as _load_dotenv_ready
+        _env_path = _DIR_SCRIPT / ".env"
+        _load_dotenv_ready(_env_path, encoding="utf-8-sig", override=True)
+        _add("dotenv", ".env recargado", True, str(_env_path), False)
+    except Exception as e_env:
+        _add("dotenv", ".env recargado", False, str(e_env)[:120], True)
+
+    if cliente is None:
+        try:
+            cliente = obtener_cliente_por_id(CLIENTE_ID_UNICO) or obtener_cliente_default()
+        except Exception:
+            cliente = {}
+    cliente = cliente or {}
+
+    # --- Cloudflare R2 ---
+    try:
+        if r2_storage is None:
+            _add("r2", "Cloudflare R2", False, "módulo r2_storage no importado (pip install boto3)", True)
+        elif r2_storage.r2_global_disabled():
+            _add("r2", "Cloudflare R2", False, "R2_ENABLED=off", True)
+        else:
+            miss = r2_storage.r2_missing_env_vars()
+            if miss:
+                _add("r2", "Cloudflare R2", False, f"Faltan vars: {', '.join(miss)}", True)
+            else:
+                s3 = r2_storage.build_s3_client()
+                bucket = (os.getenv("R2_BUCKET") or "").strip()
+                s3.head_bucket(Bucket=bucket)
+                base = (os.getenv("R2_PUBLIC_BASE_URL") or "").strip()
+                _add("r2", "Cloudflare R2", True, f"READY · bucket={bucket} · public={base[:48] or 'presign'}", True)
+    except Exception as e:
+        _add("r2", "Cloudflare R2", False, f"NO READY: {e}", True)
+
+    # --- Cloudinary ---
+    try:
+        cl = cliente.get("cloudinary") or {}
+        cname = (cl.get("cloud_name") or os.getenv("CLOUDINARY_CLOUD_NAME") or "").strip()
+        ckey = (cl.get("api_key") or os.getenv("CLOUDINARY_API_KEY") or "").strip()
+        csec = (cl.get("api_secret") or os.getenv("CLOUDINARY_API_SECRET") or "").strip()
+        if not (cname and ckey and csec):
+            _add("cloudinary", "Cloudinary", False, "credenciales incompletas", False)
+        else:
+            cloudinary.config(cloud_name=cname, api_key=ckey, api_secret=csec, secure=True)
+            import cloudinary.api as cloudinary_api
+            cloudinary_api.ping()
+            _add("cloudinary", "Cloudinary", True, f"READY · cloud={cname}", False)
+    except Exception as e:
+        _add("cloudinary", "Cloudinary", False, f"NO READY: {str(e)[:140]}", False)
+
+    # --- Supabase ---
+    try:
+        sb = cliente.get("supabase") or {}
+        url = (sb.get("url") or SUPABASE_URL or "").strip()
+        key = (sb.get("anon_key") or SUPABASE_ANON_KEY or "").strip()
+        tabla = (sb.get("tabla_nombre") or "alertas_medios").strip() or "alertas_medios"
+        if not (url and key):
+            _add("supabase", "Supabase", False, "URL/anon_key faltan", True)
+        else:
+            cli_sb = create_client(url, key)
+            cli_sb.table(tabla).select("*").limit(1).execute()
+            _add("supabase", "Supabase", True, f"READY · tabla={tabla}", True)
+    except Exception as e:
+        err = str(e)
+        if "does not exist" in err.lower() or "PGRST" in err:
+            _add("supabase", "Supabase", True, f"READY (conexión OK; tabla: {err[:80]})", True)
+        else:
+            _add("supabase", "Supabase", False, f"NO READY: {err[:140]}", True)
+
+    # --- Telegram ---
+    try:
+        tg = cliente.get("telegram") or {}
+        token = (tg.get("bot_token") or "").strip()
+        chat = (tg.get("chat_id") or "").strip()
+        if not (tg.get("enabled") and token and chat):
+            _add("telegram", "Telegram", False, "deshabilitado o sin token/chat", True)
+        else:
+            r = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
+            if r.status_code == 200 and (r.json() or {}).get("ok"):
+                uname = ((r.json() or {}).get("result") or {}).get("username") or "?"
+                _add("telegram", "Telegram", True, f"READY · @{uname} → {chat}", True)
+            else:
+                _add("telegram", "Telegram", False, f"NO READY HTTP {r.status_code}", True)
+    except Exception as e:
+        _add("telegram", "Telegram", False, f"NO READY: {e}", True)
+
+    # --- Brevo SMTP ---
+    try:
+        b = cliente.get("brevo") or {}
+        if not (b.get("enabled") and (b.get("api_key") or "").strip() and (b.get("sender_email") or "").strip()):
+            _add("brevo", "Correo (Brevo)", False, "deshabilitado o config incompleta", True)
+        else:
+            smtp_user, smtp_server, smtp_port = _brevo_smtp_login(b)
+            with smtplib.SMTP(smtp_server, smtp_port, timeout=12) as server:
+                server.starttls()
+                server.login(smtp_user, b["api_key"])
+            n_dest = len(b.get("correos_destinatarios") or [])
+            _add("brevo", "Correo (Brevo)", True, f"READY · SMTP OK · dest={n_dest}", True)
+    except Exception as e:
+        _add("brevo", "Correo (Brevo)", False, f"NO READY: {e}", True)
+
+    # --- Google Drive ---
+    try:
+        gd = cliente.get("google_drive") or {}
+        if not gd.get("enabled"):
+            _add("google_drive", "Google Drive", False, "deshabilitado", True)
+        else:
+            ok_gd, msg_gd = test_google_drive_connection()
+            _add("google_drive", "Google Drive", bool(ok_gd), ("READY · " if ok_gd else "NO READY · ") + str(msg_gd)[:140], True)
+    except Exception as e:
+        _add("google_drive", "Google Drive", False, f"NO READY: {e}", True)
+
+    # --- Google Sheets ---
+    try:
+        gs = cliente.get("google_sheets") or {}
+        sid = (gs.get("spreadsheet_id") or "").strip()
+        if not (gs.get("enabled") and sid):
+            _add("google_sheets", "Google Sheets", False, "deshabilitado o sin spreadsheet_id", True)
+        elif not (os.getenv("GOOGLE_REFRESH_TOKEN") or GOOGLE_REFRESH_TOKEN or "").strip():
+            _add("google_sheets", "Google Sheets", False, "FALTA GOOGLE_REFRESH_TOKEN", True)
+        else:
+            _add("google_sheets", "Google Sheets", True, f"READY · sheet={sid[:22]}… · rango={gs.get('range') or '—'}", True)
+    except Exception as e:
+        _add("google_sheets", "Google Sheets", False, f"NO READY: {e}", True)
+
+    # --- Bunny (opcional) ---
+    try:
+        bunny = _bunny_config_resuelta(cliente.get("bunny") or {})
+        if not bunny.get("enabled"):
+            _add("bunny", "Bunny CDN", False, "deshabilitado (opcional)", False)
+        elif not ((bunny.get("storage_zone") or "").strip() and (bunny.get("access_key") or "").strip()):
+            _add("bunny", "Bunny CDN", False, "config incompleta", False)
+        else:
+            _add("bunny", "Bunny CDN", True, f"READY · zone={bunny.get('storage_zone')}", False)
+    except Exception as e:
+        _add("bunny", "Bunny CDN", False, f"NO READY: {e}", False)
+
+    criticos_mal = [i for i in items if i["critico"] and not i["ready"]]
+    n_ok = sum(1 for i in items if i["ready"])
+    resumen = (
+        f"{n_ok}/{len(items)} READY"
+        + ("" if not criticos_mal else f" · FALTAN: {', '.join(i['label'] for i in criticos_mal)}")
+    )
+    log_info(f"Endpoints inicio sesión: {resumen}", func_name)
+    for it in items:
+        log_info(
+            f"  [{'READY' if it['ready'] else 'DOWN'}] {it['label']}: {it['detalle']}",
+            func_name,
+        )
+    return {
+        "items": items,
+        "resumen": resumen,
+        "ok_criticos": len(criticos_mal) == 0,
+        "criticos_mal": [i["label"] for i in criticos_mal],
+    }
+
+
 def mostrar_checklist_canales_inicio(forzar=False):
     """Lista en la UI el estado de canales ANTES de iniciar el monitoreo."""
     estado = revisar_estado_canales_intrant(reparar=True)
@@ -1381,7 +1568,7 @@ def mostrar_checklist_canales_inicio(forzar=False):
         "Revisión automática **antes de iniciar**. Si todo está correcto se avisa por Telegram y a autosemana@gmail.com."
     )
     if estado["ok_criticos"]:
-        st.success(f"**Todo listo para iniciar.** {estado['resumen']}")
+        st.success(f"**Configuración OK.** {estado['resumen']}")
     else:
         st.error(
             f"**No inicies aún:** faltan canales críticos → "
@@ -1397,9 +1584,63 @@ def mostrar_checklist_canales_inicio(forzar=False):
             st.markdown(f"{icon} **{item['label']}**{marca}")
             st.caption(item["detalle"])
 
+    # === Prueba real de endpoints / servicios ===
+    st.markdown("## 🔌 Endpoints y servicios — ¿READY?")
+    st.caption("Prueba en vivo al iniciar sesión (recarga `.env` + ping a R2, Supabase, Telegram, Brevo, Drive…).")
+    with st.spinner("Verificando endpoints y servicios..."):
+        ready_estado = verificar_servicios_y_endpoints_ready(estado.get("cliente"))
+    st.session_state["checklist_servicios_ready"] = ready_estado
+
+    if ready_estado.get("ok_criticos"):
+        st.success(f"**Todos los servicios críticos READY.** {ready_estado['resumen']}")
+    else:
+        st.error(
+            f"**Hay servicios DOWN:** {', '.join(ready_estado.get('criticos_mal') or [])}. "
+            f"{ready_estado.get('resumen')}"
+        )
+
+    cols_r = st.columns(2)
+    for idx, item in enumerate(ready_estado.get("items") or []):
+        with cols_r[idx % 2]:
+            icon = "🟢 READY" if item.get("ready") else ("🔴 DOWN" if item.get("critico") else "⚪ OFF")
+            st.markdown(f"**{icon} — {item.get('label')}**")
+            st.caption(item.get("detalle") or "")
+
     # Aviso Telegram + autosemana (una vez por sesión cuando todo OK, o al fallar críticos)
     try:
-        avisos = notificar_inicio_sesion_canales(estado, forzar=forzar)
+        # Combinar para el aviso: críticos de config + ready
+        estado_aviso = dict(estado)
+        if not ready_estado.get("ok_criticos"):
+            estado_aviso["ok_criticos"] = False
+            mal = list(estado_aviso.get("criticos_mal") or [])
+            for x in (ready_estado.get("criticos_mal") or []):
+                if x not in mal:
+                    mal.append(x)
+            estado_aviso["criticos_mal"] = mal
+            estado_aviso["resumen"] = f"{estado.get('resumen')} | endpoints: {ready_estado.get('resumen')}"
+            # Añadir ítems ready al bloque del aviso
+            extra_items = []
+            for it in ready_estado.get("items") or []:
+                extra_items.append({
+                    "label": f"{it['label']} (endpoint)",
+                    "activo": it.get("ready"),
+                    "critico": it.get("critico"),
+                    "detalle": it.get("detalle"),
+                })
+            estado_aviso["items"] = list(estado.get("items") or []) + extra_items
+        else:
+            estado_aviso["resumen"] = f"{estado.get('resumen')} | endpoints: {ready_estado.get('resumen')}"
+            extra_items = []
+            for it in ready_estado.get("items") or []:
+                extra_items.append({
+                    "label": f"{it['label']} (endpoint)",
+                    "activo": it.get("ready"),
+                    "critico": it.get("critico"),
+                    "detalle": it.get("detalle"),
+                })
+            estado_aviso["items"] = list(estado.get("items") or []) + extra_items
+
+        avisos = notificar_inicio_sesion_canales(estado_aviso, forzar=forzar)
         st.session_state["checklist_avisos_inicio"] = avisos
         if avisos.get("telegram"):
             ok_tg, msg_tg = avisos["telegram"]
@@ -1547,7 +1788,7 @@ def _enviar_correo_autosemana_aviso(asunto, cuerpo_texto, cliente=None):
 
 
 def obtener_cliente_default():
-    """Compat: ya no devuelve EDESUR. En v5.9+ es Intrant."""
+    """Compat: ya no devuelve EDESUR. En v6.0+ es Intrant."""
     c = None
     try:
         if os.path.exists(CLIENTES_CONFIG):
@@ -1562,7 +1803,7 @@ def obtener_cliente_default():
 
 
 def obtener_cliente_en_analisis():
-    """Cliente de monitoreo: siempre Intrant en v5.9. Canales con credenciales quedan activos."""
+    """Cliente de monitoreo: siempre Intrant en v6.0. Canales con credenciales quedan activos."""
     if MODO_SOLO_INTRANT:
         c = obtener_cliente_por_id(CLIENTE_ID_UNICO) or obtener_cliente_default()
         if c:
@@ -1655,7 +1896,7 @@ def crear_cliente_nuevo(nombre, color='#4CAF50'):
 def agregar_cliente(cliente):
     """Agrega un nuevo cliente a la lista"""
     if MODO_SOLO_INTRANT:
-        return False, "v5.9 Intrant: no se pueden agregar otros clientes"
+        return False, "v6.0 Intrant: no se pueden agregar otros clientes"
     clientes = cargar_clientes()
     # Verificar que no exista un cliente con el mismo nombre
     for c in clientes:
@@ -1669,7 +1910,7 @@ def agregar_cliente(cliente):
 def actualizar_cliente(cliente_id, datos_actualizados):
     """Actualiza un cliente existente"""
     if MODO_SOLO_INTRANT and (cliente_id or '').strip().lower() != CLIENTE_ID_UNICO:
-        return False, "v5.9 Intrant: solo se puede editar Intrant"
+        return False, "v6.0 Intrant: solo se puede editar Intrant"
     clientes = cargar_clientes()
     for i, cliente in enumerate(clientes):
         if cliente.get('id') == cliente_id:
@@ -1686,9 +1927,9 @@ def actualizar_cliente(cliente_id, datos_actualizados):
 def eliminar_cliente(cliente_id):
     """Elimina un cliente de la lista"""
     if (cliente_id or '').strip().lower() == CLIENTE_ID_UNICO:
-        return False, "No se puede eliminar Intrant (cliente único v5.9)"
+        return False, "No se puede eliminar Intrant (cliente único v6.0)"
     if MODO_SOLO_INTRANT:
-        return False, "v5.9 Intrant: no hay otros clientes que eliminar"
+        return False, "v6.0 Intrant: no hay otros clientes que eliminar"
     clientes = cargar_clientes()
     clientes_filtrados = [c for c in clientes if c.get('id') != cliente_id]
     if len(clientes_filtrados) == len(clientes):
@@ -1698,7 +1939,7 @@ def eliminar_cliente(cliente_id):
     return False, "Error eliminando cliente"
 
 def obtener_clientes_activos():
-    """Retorna clientes activos. v5.9: solo Intrant (nunca recrea EDESUR)."""
+    """Retorna clientes activos. v6.0: solo Intrant (nunca recrea EDESUR)."""
     if MODO_SOLO_INTRANT:
         asegurar_modo_solo_intrant()
         clientes = cargar_clientes()
@@ -2130,7 +2371,7 @@ def enviar_brevo_cliente(cliente, termino_encontrado, resumen_completo, nombre_v
             cliente_nombre=cliente,
         )
         
-        # Texto plano: siempre listar Cloudinary y R2 (obligatorios en correo de coincidencia)
+        # Texto plano: solo R2 (Cloudinary/Bunny omitidos por ahora)
         _arch_plano_lines = archivo_broadcast_lineas_correo_plano(nombre_video)
         text_content = f"""
 Coincidencia detectada: {termino_encontrado}
@@ -2140,10 +2381,8 @@ Medio: {info_medio}
 
 {resumen_completo}
 
-=== ENLACES DEL VIDEO (obligatorios) ===
-Video (Cloudinary): {video_url or 'No disponible'}
+=== ENLACE DEL VIDEO ===
 Video (Cloudflare R2): {video_url_r2 or 'No disponible'}
-Video (Bunny CDN): {video_url_bunny or 'No disponible'}
 
 ---
 Sistema de Análisis de Videos - {cliente_nombre}
@@ -2152,28 +2391,20 @@ Sistema de Análisis de Videos - {cliente_nombre}
         msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
         msg.attach(MIMEText(html_content, 'html', 'utf-8'))
         
-        # Validar enlaces obligatorios Cloudinary + R2
-        _c_ok = bool((video_url or "").strip())
+        # Validar enlace obligatorio R2
         _r_ok = bool((video_url_r2 or "").strip())
-        if video_url or video_url_bunny or video_url_r2:
-            log_info(
-                f"URLs correo coincidencia: Cloudinary={video_url or '-'} | Bunny={video_url_bunny or '-'} | R2={video_url_r2 or '-'}",
-                func_name,
-            )
-        if not (_c_ok and _r_ok):
-            faltan = []
-            if not _c_ok:
-                faltan.append("Cloudinary")
-            if not _r_ok:
-                faltan.append("R2")
+        log_info(
+            f"URLs correo coincidencia: R2={video_url_r2 or '-'} (Cloudinary/Bunny omitidos en correo)",
+            func_name,
+        )
+        if not _r_ok:
             log_warning(
-                f"Correo de coincidencia SIN enlace(s) obligatorio(s): {', '.join(faltan)}",
+                "Correo de coincidencia SIN enlace R2",
                 func_name,
             )
             try:
                 st.warning(
-                    f"⚠️ El correo de coincidencia va sin: **{' + '.join(faltan)}**. "
-                    "Debe incluir links de Cloudinary y R2."
+                    "⚠️ El correo de coincidencia va sin URL de **Cloudflare R2**."
                 )
             except Exception:
                 pass
@@ -4050,12 +4281,30 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
     st.markdown(
         f"- **Google Drive** para este cliente (`google_drive.enabled`): **{'✅ encendido' if cliente.get('google_drive', {}).get('enabled') else '❌ apagado — no sube TXT ni MP4'}**"
     )
+    _r2_ui = (video_url_r2 or "").strip()
+    st.markdown("### ☁️ Enlace R2 que se envía a los destinos")
+    if _r2_ui:
+        st.success(f"**Confirmado — URL Cloudflare R2:** `{_r2_ui}`")
+        st.caption(
+            "Este enlace R2 se incluye en: **correo (Brevo)**, **Supabase** (`url_video` / `enlace_directo`), "
+            "**Telegram** (video CDN / mensaje), **Webhook** (si activo) y **Google Sheets** (si no hay link Drive)."
+        )
+        st.code(_r2_ui, language=None)
+    else:
+        st.error(
+            "❌ **Sin URL R2** — el correo y Supabase no tendrán enlace de video R2. "
+            "Revisa `.env` (R2_ENDPOINT / R2_BUCKET) y la subida a Cloudflare R2."
+        )
     st.divider()
 
     # === 1. ENVIAR A TELEGRAM ===
     if cliente.get('telegram', {}).get('enabled'):
         try:
             st.markdown("##### 1️⃣ Telegram")
+            if _r2_ui:
+                st.caption(f"☁️ Enviando enlace R2 a Telegram: `{_r2_ui}`")
+            else:
+                st.caption("☁️ Sin URL R2 para Telegram")
             with st.spinner(f"📱 Enviando a Telegram de {cliente_nombre}..."):
                 exito, msg = enviar_telegram_cliente(
                     cliente, mensaje_completo, clip_path, video_url=video_url, video_url_bunny=video_url_bunny, video_url_r2=video_url_r2
@@ -4063,6 +4312,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                 resultados['telegram'] = (exito, msg)
                 if exito:
                     st.success(f"📱 Telegram: {msg}")
+                    if _r2_ui:
+                        st.caption(f"✅ Telegram recibió enlace R2: `{_r2_ui}`")
                 else:
                     st.warning(f"📱 Telegram: {msg}")
         except Exception as e:
@@ -4076,6 +4327,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
     if cliente.get('webhook', {}).get('enabled'):
         try:
             st.markdown("##### 2️⃣ Webhook")
+            if _r2_ui:
+                st.caption(f"☁️ Enviando `video_url_r2` al webhook: `{_r2_ui}`")
             with st.spinner(f"🌐 Enviando a Webhook de {cliente_nombre}..."):
                 exito, msg = enviar_webhook_cliente(
                     cliente, clip_path or nombre_archivo, mensaje_completo, [termino_encontrado],
@@ -4084,6 +4337,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                 resultados['webhook'] = (exito, msg)
                 if exito:
                     st.success(f"🌐 Webhook: {msg}")
+                    if _r2_ui:
+                        st.caption(f"✅ Webhook recibió enlace R2: `{_r2_ui}`")
                 else:
                     st.warning(f"🌐 Webhook: {msg}")
         except Exception as e:
@@ -4097,6 +4352,10 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
     if cliente.get('brevo', {}).get('enabled'):
         try:
             st.markdown("##### 3️⃣ Correo (Brevo)")
+            if _r2_ui:
+                st.caption(f"☁️ Correo llevará **solo** enlace R2 (sin Cloudinary/Bunny): `{_r2_ui}`")
+            else:
+                st.warning("⚠️ Correo sin URL R2 — el destinatario no verá enlace de video.")
             with st.spinner(f"📧 Enviando correo de {cliente_nombre}..."):
                 exito, msg = enviar_brevo_cliente(
                     cliente, termino_encontrado, resumen_para_email, 
@@ -4109,6 +4368,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                 resultados['brevo'] = (exito, msg)
                 if exito:
                     st.success(f"📧 Brevo: {msg}")
+                    if _r2_ui:
+                        st.caption(f"✅ Correo enviado con enlace R2: `{_r2_ui}`")
                 else:
                     st.warning(f"📧 Brevo: {msg}")
         except Exception as e:
@@ -4184,6 +4445,10 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
     if cliente.get('supabase', {}).get('enabled'):
         try:
             st.markdown("##### 5️⃣ Supabase")
+            if _r2_ui:
+                st.caption(f"☁️ Supabase recibirá R2 en `url_video`: `{_r2_ui}`")
+            else:
+                st.warning("⚠️ Supabase sin URL R2")
             with st.spinner(f"🗄️ Guardando en Supabase de {cliente_nombre}..."):
                 coincidencia_item = {
                     'termino': termino_encontrado,
@@ -4192,7 +4457,7 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                 }
                 url_supa, enlace_supa = _urls_video_enlace_supabase(video_url, video_url_bunny, video_url_r2)
                 st.caption(
-                    f"Supabase urls — primario (R2→Cloudinary→Bunny): `{url_supa or '—'}` · "
+                    f"✅ Confirmado Supabase — url_video (R2): `{url_supa or '—'}` · "
                     f"enlace_directo: `{enlace_supa or '—'}`"
                 )
                 exito, msg = enviar_supabase_cliente(
@@ -4202,6 +4467,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                 resultados['supabase'] = (exito, msg)
                 if exito:
                     st.success(f"🗄️ Supabase: {msg}")
+                    if url_supa:
+                        st.caption(f"✅ Insertado con enlace R2: `{url_supa}`")
                 else:
                     st.warning(f"🗄️ Supabase: {msg}")
         except Exception as e_sb:
@@ -4228,6 +4495,10 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                     (link_drive_video_coincidencia or "").strip()
                     or (video_url_r2 or video_url or "").strip()
                 )
+                if _r2_ui and url_gs == _r2_ui:
+                    st.caption(f"☁️ Sheets usará enlace R2: `{_r2_ui}`")
+                elif _r2_ui:
+                    st.caption(f"☁️ Sheets URL (Drive o R2): `{url_gs or '—'}` · R2 disponible: `{_r2_ui}`")
                 rango = (gs.get("range") or "Hoja 1!A:G").strip()
                 fila, incluir_indice, formato = construir_fila_google_sheet_cliente(
                     cliente=cliente,
@@ -4251,6 +4522,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                 resultados["google_sheets"] = (ok_gs, msg_gs)
                 if ok_gs:
                     st.success(f"📊 Google Sheets: {msg_gs}")
+                    if url_gs:
+                        st.caption(f"✅ Fila con URL: `{url_gs}`")
                 else:
                     st.warning(f"📊 Google Sheets: {msg_gs}")
         except Exception as e_gs:
@@ -4264,6 +4537,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
     # === GENERAR MD ANALISISHOY ===
     # Guardar todas las coincidencias de la sesión en Analisishoy_YYYYMMDD.md
     st.markdown("##### 7️⃣ AnalisisHoy (MD local)")
+    if _r2_ui:
+        st.caption(f"☁️ AnalisisHoy guardará enlace R2: `{_r2_ui}`")
     try:
         ok_md, ruta_o_error = generar_analisishoy_md(
             nombre_archivo=nombre_archivo,
@@ -4279,6 +4554,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
         if ok_md:
             st.success(f"📄 AnalisisHoy MD actualizado: {os.path.basename(ruta_o_error)}")
             st.caption(f"Informe general: `{INFORME_GENERAL_PATH}`")
+            if _r2_ui:
+                st.caption(f"✅ MD con R2: `{_r2_ui}`")
         else:
             st.warning(f"⚠️ No se pudo escribir AnalisisHoy MD: {ruta_o_error}")
             log_warning(f"No se pudo escribir AnalisisHoy MD: {ruta_o_error}", "enviar_coincidencia_a_cliente")
@@ -4951,6 +5228,14 @@ def enviar_coincidencia_inmediata(nombre_archivo, termino_encontrado, contexto_t
             _u_supa, _e_supa = _urls_video_enlace_supabase(_cloud_final, _bunny_final, video_url_r2)
             st.markdown(f"- **Supabase url_video:** `{(_u_supa or '—')}`")
             st.markdown(f"- **Supabase enlace_directo:** `{(_e_supa or '—')}`")
+            if video_url_r2:
+                st.success(
+                    "✅ **Confirmado:** este enlace R2 se enviará a correo, Supabase, Telegram, "
+                    "Webhook (si activo) y Sheets (si no hay Drive)."
+                )
+                st.code(video_url_r2, language=None)
+            else:
+                st.error("❌ Sin URL R2 — los destinos no recibirán enlace de video R2.")
 
         # 🆕 ENVIAR A TODOS LOS DESTINOS DEL CLIENTE (R2 primario + Cloudinary)
         resultados = enviar_coincidencia_a_cliente(
@@ -4977,6 +5262,10 @@ def enviar_coincidencia_inmediata(nombre_archivo, termino_encontrado, contexto_t
         
         # Mostrar resumen de envíos del cliente
         st.success(f"✅ Envío completado para cliente: {cliente_nombre}")
+        if video_url_r2:
+            st.info(f"☁️ **R2 enviado a los destinos:** `{video_url_r2}`")
+        else:
+            st.warning("⚠️ Envío terminado **sin** URL R2 en los destinos.")
         
         # 🆕 SIEMPRE retornar después de enviar a través del cliente
         # Esto evita duplicados cuando el cliente default también tiene servicios configurados
@@ -6007,7 +6296,7 @@ TRANSCRIPCIÓN COMPLETA:
 {transcripcion_completa}
 
 ===============================================
-GENERADO POR: Video Analyzer IA v5.9
+GENERADO POR: Video Analyzer IA v6.0
 ===============================================
 """
             
@@ -6749,7 +7038,7 @@ def generar_md_sesion_coincidencias(
         # ============================
         md.append(f"# 🎯 Reporte de Sesión - Coincidencias Detectadas")
         md.append(f"")
-        md.append(f"> **Video Analyzer IA v5.9** | Sesión: {fecha_legible}")
+        md.append(f"> **Video Analyzer IA v6.0** | Sesión: {fecha_legible}")
         md.append(f"")
         md.append(f"---")
         md.append(f"")
@@ -6934,7 +7223,7 @@ def generar_md_sesion_coincidencias(
         # ============================
         # PIE
         # ============================
-        md.append(f"_Reporte generado automáticamente por Video Analyzer IA v5.9 - {fecha_legible}_")
+        md.append(f"_Reporte generado automáticamente por Video Analyzer IA v6.0 - {fecha_legible}_")
         
         # === ESCRIBIR ARCHIVO ===
         contenido_final = "\n".join(md)
@@ -7499,12 +7788,8 @@ def crear_plantilla_email_html(
     
     v_r2_raw = (video_url_r2 or "").strip()
     vr2_esc = html_module.escape(v_r2_raw) if v_r2_raw else ""
-    v_cloud_raw = (video_url or "").strip()
-    v_cloud_esc = html_module.escape(v_cloud_raw) if v_cloud_raw else ""
-    v_bunny_raw = (video_url_bunny or "").strip()
-    v_bunny_esc = html_module.escape(v_bunny_raw) if v_bunny_raw else ""
 
-    # Sección OBLIGATORIA de enlaces Cloudinary + R2 (siempre visible en el correo)
+    # Correo: solo Cloudflare R2 (Cloudinary/Bunny omitidos por ahora)
     def _fila_enlace(nombre, url_raw, url_esc, color):
         if url_raw:
             return f"""
@@ -7523,59 +7808,32 @@ def crear_plantilla_email_html(
 
     enlaces_obligatorios_html = f"""
         <div style="margin: 28px 0; padding: 22px; background: #fff; border-radius: 12px; border: 2px solid {primary_color};">
-            <h3 style="margin: 0 0 14px 0; color: {primary_color}; font-size: 18px;">🔗 Enlaces del video (obligatorios)</h3>
+            <h3 style="margin: 0 0 14px 0; color: {primary_color}; font-size: 18px;">🔗 Enlace del video</h3>
             <p style="margin: 0 0 12px 0; color: #6c757d; font-size: 13px;">
-              El correo de coincidencia debe incluir Cloudinary y Cloudflare R2 cuando el clip se subió correctamente.
+              Video alojado en Cloudflare R2.
             </p>
             <table style="width:100%;border-collapse:collapse;font-size:14px;">
-              {_fila_enlace("Cloudinary", v_cloud_raw, v_cloud_esc, "#007bff")}
               {_fila_enlace("Cloudflare R2", v_r2_raw, vr2_esc, "#e65100")}
-              {_fila_enlace("Bunny CDN", v_bunny_raw, v_bunny_esc, "#ee5a24") if (v_bunny_raw or True) else ""}
             </table>
         </div>
         """
 
-    # Botón de reproducir al inicio
+    # Botón de reproducir: solo R2
     play_intro_section = ""
-    _intro_primary = video_url or video_url_bunny or v_r2_raw or None
-    if _intro_primary:
+    if v_r2_raw:
         play_intro_section = f"""
         <div style="text-align: center; margin: 30px 0;">
-            <a href="{_intro_primary}" target="_blank" style="background: linear-gradient(135deg, #ff4757 0%, #ff3742 100%); border: none; border-radius: 50px; padding: 15px 30px; color: white; font-size: 18px; font-weight: 600; cursor: pointer; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 12px; box-shadow: 0 4px 15px rgba(255, 71, 87, 0.3); text-decoration: none;">
+            <a href="{vr2_esc}" target="_blank" style="background: linear-gradient(135deg, #f57c00 0%, #e65100 100%); border: none; border-radius: 50px; padding: 15px 30px; color: white; font-size: 18px; font-weight: 600; cursor: pointer; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 12px; box-shadow: 0 4px 15px rgba(230, 81, 0, 0.35); text-decoration: none;">
                 ▶️ Reproducir Video de Coincidencia
             </a>
         </div>
         """
-    if video_url_bunny and video_url and video_url_bunny != video_url:
-        play_intro_section += f"""
-        <div style="text-align: center; margin: 12px 0 30px 0;">
-            <a href="{video_url_bunny}" target="_blank" style="background: linear-gradient(135deg, #ff9f43 0%, #ee5a24 100%); border: none; border-radius: 50px; padding: 12px 28px; color: white; font-size: 16px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 10px; box-shadow: 0 4px 12px rgba(238, 90, 36, 0.35);">
-                ▶️ Reproducir vía Bunny CDN
-            </a>
-        </div>
-        """
-    if v_r2_raw and v_r2_raw not in ((video_url or "").strip(), (video_url_bunny or "").strip()):
-        play_intro_section += f"""
-        <div style="text-align: center; margin: 12px 0 30px 0;">
-            <a href="{vr2_esc}" target="_blank" style="background: linear-gradient(135deg, #f57c00 0%, #e65100 100%); border: none; border-radius: 50px; padding: 12px 28px; color: white; font-size: 16px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 10px; box-shadow: 0 4px 12px rgba(230, 81, 0, 0.35);">
-                ▶️ Reproducir copia Cloudflare R2
-            </a>
-        </div>
-        """
     
-    _badge_parts = []
-    if video_url:
-        _badge_parts.append('🌐 <span>Cloudinary CDN</span>')
-    if video_url_bunny:
-        _badge_parts.append('🐰 <span>Bunny CDN</span>')
-    if v_r2_raw:
-        _badge_parts.append('☁️ <span>Cloudflare R2</span>')
-    _badges_join = '<span>·</span>'.join(_badge_parts)
+    _badges_join = '☁️ <span>Cloudflare R2</span>' if v_r2_raw else ''
 
-    # Sección de video simplificada (reproductor usa Cloudinary si existe; si no, Bunny o R2)
+    # Reproductor y botones: solo R2
     video_section = ""
-    _src_player = video_url or video_url_bunny or v_r2_raw
-    if _src_player:
+    if v_r2_raw:
         video_section = f"""
         <div style="margin: 30px 0; text-align: center;">
             <h3 style="color: {primary_color}; margin: 0 0 20px 0; font-size: 20px; display: flex; align-items: center; justify-content: center;">
@@ -7585,7 +7843,7 @@ def crear_plantilla_email_html(
             
             <div style="position: relative; max-width: 650px; margin: 0 auto; background: #000; border-radius: 12px; overflow: hidden; box-shadow: 0 8px 25px rgba(0,0,0,0.3);">
                 <video id="main-video" style="width: 100%; height: 400px; object-fit: cover; cursor: pointer;" controls preload="metadata">
-                    <source src="{_src_player}" type="video/mp4">
+                    <source src="{vr2_esc}" type="video/mp4">
                     Tu navegador no soporta la reproducción de video.
                 </video>
             </div>
@@ -7596,20 +7854,6 @@ def crear_plantilla_email_html(
                 <div style="color: #6c757d; font-size: 14px; display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap;">
                     {_badges_join}
                 </div>
-            </div>
-        </div>
-        """
-    if v_r2_raw and _src_player and v_r2_raw != _src_player:
-        video_section += f"""
-        <div style="margin: 30px 0; text-align: center;">
-            <h3 style="color: {primary_color}; margin: 0 0 20px 0; font-size: 18px;">
-                ☁️ Copia en Cloudflare R2
-            </h3>
-            <div style="position: relative; max-width: 650px; margin: 0 auto; background: #000; border-radius: 12px; overflow: hidden; box-shadow: 0 8px 25px rgba(0,0,0,0.3);">
-                <video style="width: 100%; height: 400px; object-fit: cover; cursor: pointer;" controls preload="metadata">
-                    <source src="{vr2_esc}" type="video/mp4">
-                    Tu navegador no soporta la reproducción de video.
-                </video>
             </div>
         </div>
         """
@@ -7677,9 +7921,7 @@ def crear_plantilla_email_html(
                 
                 <!-- Botones Centrados -->
                 <div style="display: flex; gap: 15px; justify-content: center; margin: 30px 0; flex-wrap: wrap;">
-                    {f'<a href="{video_url}" target="_blank" style="padding: 15px 30px; border: none; border-radius: 30px; text-decoration: none; font-weight: 600; text-align: center; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 16px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); background: linear-gradient(135deg, #007bff 0%, #0056b3 100%); color: white;">🔗 Ver en Nueva Pestaña (Cloudinary)</a>' if video_url else ''}
-                    {f'<a href="{video_url_bunny}" target="_blank" style="padding: 15px 30px; border: none; border-radius: 30px; text-decoration: none; font-weight: 600; text-align: center; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 16px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); background: linear-gradient(135deg, #e67e22 0%, #d35400 100%); color: white;">🔗 Ver en Bunny CDN</a>' if video_url_bunny and video_url_bunny != video_url else (f'<a href="{video_url_bunny}" target="_blank" style="padding: 15px 30px; border: none; border-radius: 30px; text-decoration: none; font-weight: 600; text-align: center; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 16px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); background: linear-gradient(135deg, #007bff 0%, #0056b3 100%); color: white;">🔗 Ver en Nueva Pestaña</a>' if video_url_bunny and not video_url else '')}
-                    {f'<a href="{vr2_esc}" target="_blank" style="padding: 15px 30px; border: none; border-radius: 30px; text-decoration: none; font-weight: 600; text-align: center; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 16px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); background: linear-gradient(135deg, #ef6c00 0%, #e65100 100%); color: white;">🔗 Cloudflare R2</a>' if vr2_esc else ''}
+                    {f'<a href="{vr2_esc}" target="_blank" style="padding: 15px 30px; border: none; border-radius: 30px; text-decoration: none; font-weight: 600; text-align: center; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 16px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); background: linear-gradient(135deg, #ef6c00 0%, #e65100 100%); color: white;">🔗 Abrir video (Cloudflare R2)</a>' if vr2_esc else ''}
                     <a href="#" style="padding: 15px 30px; border: none; border-radius: 30px; text-decoration: none; font-weight: 600; text-align: center; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 16px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); background: linear-gradient(135deg, #28a745 0%, #1e7e34 100%); color: white;">⬇️ Descargar Video</a>
                     <a href="#" style="padding: 15px 30px; border: none; border-radius: 30px; text-decoration: none; font-weight: 600; text-align: center; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 16px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); background: linear-gradient(135deg, #17a2b8 0%, #138496 100%); color: white;">📊 Ver Análisis Completo</a>
                 </div>
@@ -8015,7 +8257,7 @@ def generar_html_resumen_diario(coincidencias, cliente_nombre, corte_label, fech
         <!-- Footer -->
         <div style="background: #343a40; color: white; padding: 20px; border-radius: 0 0 16px 16px; text-align: center;">
             <p style="margin: 4px 0; opacity: 0.8; font-size: 13px;">
-                🤖 Resumen generado automáticamente por Video Analyzer IA v5.9
+                🤖 Resumen generado automáticamente por Video Analyzer IA v6.0
             </p>
             <p style="margin: 4px 0; opacity: 0.6; font-size: 12px;">
                 {datetime.now().strftime('%d/%m/%Y %H:%M:%S')} &middot; {cliente_nombre}
@@ -8777,7 +9019,7 @@ def enviar_clips_a_telegram(clips_generados, resumen, terminos_detectados, video
 📋 *RESUMEN EJECUTIVO:*
 {resumen}
 
-🌐 *Servidor:* Analizador de Videos IA v5.9
+🌐 *Servidor:* Analizador de Videos IA v6.0
 
 ⬇️ *Videos a continuación...*"""
         
@@ -8894,7 +9136,7 @@ def test_telegram_connection():
 
 ✅ Bot conectado correctamente
 ⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-🤖 Analizador de Videos IA v5.9
+🤖 Analizador de Videos IA v6.0
 
 Este es un mensaje de prueba."""
     
@@ -9027,7 +9269,7 @@ def init_session_state():
     except Exception:
         pass
 
-# v5.9: purgar EDESUR/MINERD/Presidencia antes de la UI
+# v6.0: purgar EDESUR/MINERD/Presidencia antes de la UI
 try:
     asegurar_modo_solo_intrant()
 except Exception as _e_solo:
@@ -9289,9 +9531,9 @@ with col5:
     else:
         st.warning("📧 **Brevo** ⚠️\nNo configurado")
     
-st.title("🎬 Análisis Automático de Videos — v5.9 Intrant ✅")
+st.title("🎬 Análisis Automático de Videos — v6.0 Intrant ✅")
 st.info(
-    f"🧠 **v5.9 Intrant** | Solo cliente **Intrant** (sin EDESUR/MINERD/Presidencia). "
+    f"🧠 **v6.0 Intrant** | Solo cliente **Intrant** (sin EDESUR/MINERD/Presidencia). "
     f"Cadena: Kimi → GLM → Gemini/GPT-4o → DeepSeek. Preferido: **{obtener_etiqueta_motor_sesion()}**. "
     "Lun–vie: horarios de escaneo (sidebar). **06:00–09:00**, **21:00–24:00** y sáb/dom y CDN/TRA: todos."
 )
@@ -10524,20 +10766,29 @@ with st.sidebar:
 if not st.session_state.get("checklist_canales_visto"):
     mostrar_checklist_canales_inicio(forzar=True)
 else:
+    _ready_sum = (st.session_state.get("checklist_servicios_ready") or {}).get("resumen", "")
     with st.expander(
-        f"✅ Checklist canales Intrant — {st.session_state.get('checklist_canales_estado', {}).get('resumen', 'ver detalle')}",
+        f"✅ Checklist + endpoints — {st.session_state.get('checklist_canales_estado', {}).get('resumen', 'ver detalle')}"
+        + (f" | {_ready_sum}" if _ready_sum else ""),
         expanded=False,
     ):
-        if st.button("🔄 Re-verificar canales ahora", key="btn_recheck_canales"):
+        if st.button("🔄 Re-verificar canales y endpoints ahora", key="btn_recheck_canales"):
             st.session_state["aviso_inicio_ok_enviado"] = False
             st.session_state["aviso_inicio_fail_enviado"] = False
             st.session_state["checklist_canales_visto"] = False
             st.rerun()
         else:
             _est = st.session_state.get("checklist_canales_estado") or revisar_estado_canales_intrant(reparar=False)
+            st.markdown("**Config / canales**")
             for _it in _est.get("items", []):
                 _ic = "✅" if _it["activo"] else ("❌" if _it["critico"] else "⚪")
                 st.markdown(f"{_ic} **{_it['label']}** — {_it['detalle']}")
+            _rdy = st.session_state.get("checklist_servicios_ready") or {}
+            if _rdy.get("items"):
+                st.markdown("**Endpoints READY**")
+                for _it in _rdy.get("items", []):
+                    _ic = "🟢" if _it.get("ready") else ("🔴" if _it.get("critico") else "⚪")
+                    st.markdown(f"{_ic} **{_it.get('label')}** — {_it.get('detalle')}")
             _av = st.session_state.get("checklist_avisos_inicio") or {}
             if _av.get("telegram"):
                 st.caption(f"📱 Telegram inicio: {_av['telegram']}")
@@ -14480,7 +14731,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         f.write(f"Fecha creación: {datetime.now().isoformat()}\n")
                         f.write(f"Archivo origen: {rel} ({tipo_archivo})\n")
                         f.write(f"Términos buscados: {', '.join(terminos_nombres)}\n")
-                        f.write(f"Generado por: Video Analyzer IA v5.9\n")
+                        f.write(f"Generado por: Video Analyzer IA v6.0\n")
             
                 # ========== GUARDAR TRANSCRIPCIÓN COMPLETA DEL VIDEO ==========
                 transcripcion_completa_path = os.path.join(archivo_main_dir, "TRANSCRIPCION_COMPLETA.txt")
@@ -14511,7 +14762,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                             f.write(f"- Total de palabras: {len(transcripcion_mistral.split())}\n")
                             f.write(f"- Total de caracteres: {len(transcripcion_mistral)}\n")
                             f.write(f"\n{'='*80}\n")
-                            f.write(f"✅ Generado automáticamente por Video Analyzer IA v5.9\n")
+                            f.write(f"✅ Generado automáticamente por Video Analyzer IA v6.0\n")
                     
                         log_info(f"✅ Transcripción completa guardada: {transcripcion_completa_path}", func_name)
                         if not mostrar_solo_relevantes:
@@ -16517,7 +16768,7 @@ with tab4:
         st.markdown("### 🏢 Entidades y Rutas de Envío")
     with col_header2:
         if MODO_SOLO_INTRANT:
-            st.caption("v5.9: solo Intrant")
+            st.caption("v6.0: solo Intrant")
         elif st.button("➕ Nueva Entidad", type="primary", key="btn_abrir_nueva"):
             st.session_state['mostrar_form_nueva'] = not st.session_state.get('mostrar_form_nueva', False)
     

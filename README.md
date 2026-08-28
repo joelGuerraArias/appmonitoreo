@@ -2,6 +2,31 @@
 
 ## 📌 Cambios automáticos
 
+- [2026-08-28 13:30] FEAT: Video Analyzer v6.0
+  - Correo solo R2, UI confirma enlace R2 por destino, checklist READY/DOWN al inicio, término juan manuel mendez.
+
+---
+
+- [2026-08-17 00:12] MOD: término de búsqueda «juan manuel mendez»
+  - Añadido a Intrant (`TERMINOS_INTRANT_CANONICOS` + `terminos_guardados.json`).
+
+---
+
+- [2026-08-12 09:05] FEAT: checklist inicio con endpoints READY
+  - Al iniciar sesión recarga `.env` y prueba en vivo R2, Cloudinary, Supabase, Telegram, Brevo, Drive, Sheets y Bunny; UI muestra READY/DOWN. R2 pasa a crítico.
+
+---
+
+- [2026-08-12 09:00] MOD: UI confirma envío del enlace R2 por destino
+  - Antes/después de Telegram, Brevo, Webhook, Supabase y Sheets se muestra y confirma la URL Cloudflare R2 que se está enviando.
+
+---
+
+- [2026-08-12 08:55] MOD: correo de coincidencia solo R2
+  - Plantilla Brevo/HTML y texto plano: se quitan Cloudinary y Bunny; solo se muestra y valida el enlace Cloudflare R2.
+
+---
+
 - [2026-08-12 08:35] FEAT: Video Analyzer v5.9
   - R2 primario + Cloudinary también (fallback): clips suben a Cloudflare R2 primero y también a Cloudinary. Supabase/Telegram/Sheets priorizan R2 → Cloudinary → Bunny. Restaura vars R2_ENDPOINT/BUCKET si faltan en `.env`.
 

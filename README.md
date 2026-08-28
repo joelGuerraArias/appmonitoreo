@@ -2,6 +2,11 @@
 
 ## 📌 Cambios automáticos
 
+- [2026-08-28 13:45] FEAT: Video Analyzer v6.1
+  - Soporte de audio (mp3, wav, m4a, aac, flac): misma lógica que video — transcripción, coincidencias, clip mp3, R2, correo, Telegram, Supabase, Sheets y Drive.
+
+---
+
 - [2026-08-28 13:30] FEAT: Video Analyzer v6.0
   - Correo solo R2, UI confirma enlace R2 por destino, checklist READY/DOWN al inicio, término juan manuel mendez.
 

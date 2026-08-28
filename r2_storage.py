@@ -93,8 +93,18 @@ def upload_local_file(
     extra: dict[str, str] = {}
     if content_type:
         extra["ContentType"] = content_type
-    elif path.suffix.lower() == ".mp4":
-        extra["ContentType"] = "video/mp4"
+    else:
+        suffix = path.suffix.lower()
+        mime_map = {
+            ".mp4": "video/mp4",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".m4a": "audio/mp4",
+            ".aac": "audio/aac",
+            ".flac": "audio/flac",
+        }
+        if suffix in mime_map:
+            extra["ContentType"] = mime_map[suffix]
 
     bucket = _env("R2_BUCKET")
     s3 = build_s3_client()

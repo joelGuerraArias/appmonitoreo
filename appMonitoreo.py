@@ -542,8 +542,8 @@ CLOUDINARY_CONFIG = os.path.join(CARPETA_PROCESADOS, "cloudinary_config.json")  
 BUNNY_CONFIG = os.path.join(CARPETA_PROCESADOS, "bunny_config.json")  # Configuración de Bunny.net Storage
 CACHE_ESCANEO = os.path.join(CARPETA_PROCESADOS, "cache_escaneo.json")  # Caché de archivos escaneados
 CLIENTES_CONFIG = str(_DIR_SCRIPT / "clientes_config.json")
-# v6.0 Intrant: un solo cliente. Evita reaparición de EDESUR/MINERD/Presidencia y correos ajenos.
-APP_VERSION = "6.0"
+# v6.1 Intrant: un solo cliente. Evita reaparición de EDESUR/MINERD/Presidencia y correos ajenos.
+APP_VERSION = "6.1"
 MODO_SOLO_INTRANT = True
 CLIENTE_ID_UNICO = "intrant"
 TERMINOS_INTRANT_CANONICOS = (
@@ -601,6 +601,54 @@ try:
     DURACION_MINIMA_SEGUNDOS_PROCESAR = max(0, int(os.getenv("VIDEO_DURACION_MINIMA_SEGUNDOS", "0")))
 except ValueError:
     DURACION_MINIMA_SEGUNDOS_PROCESAR = 0
+
+EXTENSIONES_VIDEO = (".mp4",)
+EXTENSIONES_AUDIO = (".mp3", ".wav", ".m4a", ".aac", ".flac")
+EXTENSIONES_MEDIA = EXTENSIONES_VIDEO + EXTENSIONES_AUDIO
+
+
+def _extension_archivo(path):
+    return os.path.splitext(path)[1].lower()
+
+
+def es_archivo_video(path):
+    return _extension_archivo(path) in EXTENSIONES_VIDEO
+
+
+def es_archivo_audio(path):
+    return _extension_archivo(path) in EXTENSIONES_AUDIO
+
+
+def es_archivo_media(path):
+    return _extension_archivo(path) in EXTENSIONES_MEDIA
+
+
+def tipo_archivo_desde_path(path):
+    return "Audio" if es_archivo_audio(path) else "Video"
+
+
+def es_nombre_subclip_generado(filename):
+    ext = _extension_archivo(filename)
+    if ext not in (".mp4", ".mp3"):
+        return False
+    parts = filename.split("_")
+    return len(parts) >= 4 and parts[0].isdigit() and len(parts[0]) == 8
+
+
+def content_type_por_extension(path):
+    return {
+        ".mp4": "video/mp4",
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".flac": "audio/flac",
+    }.get(_extension_archivo(path), "application/octet-stream")
+
+
+def icono_tipo_archivo(path):
+    return "🎧" if es_archivo_audio(path) else "🎞️"
+
 # Subcarpetas dentro de CARPETA_PROCESADOS (todo lo generado queda bajo "videos procesados")
 CARPETA_VIDEOSCHECK = os.path.join(CARPETA_PROCESADOS, "videoscheck")
 CARPETA_ARCHIVOS_FALLIDOS = os.path.join(CARPETA_PROCESADOS, "archivos_fallidos")
@@ -1788,7 +1836,7 @@ def _enviar_correo_autosemana_aviso(asunto, cuerpo_texto, cliente=None):
 
 
 def obtener_cliente_default():
-    """Compat: ya no devuelve EDESUR. En v6.0+ es Intrant."""
+    """Compat: ya no devuelve EDESUR. En v6.1+ es Intrant."""
     c = None
     try:
         if os.path.exists(CLIENTES_CONFIG):
@@ -1803,7 +1851,7 @@ def obtener_cliente_default():
 
 
 def obtener_cliente_en_analisis():
-    """Cliente de monitoreo: siempre Intrant en v6.0. Canales con credenciales quedan activos."""
+    """Cliente de monitoreo: siempre Intrant en v6.1. Canales con credenciales quedan activos."""
     if MODO_SOLO_INTRANT:
         c = obtener_cliente_por_id(CLIENTE_ID_UNICO) or obtener_cliente_default()
         if c:
@@ -1896,7 +1944,7 @@ def crear_cliente_nuevo(nombre, color='#4CAF50'):
 def agregar_cliente(cliente):
     """Agrega un nuevo cliente a la lista"""
     if MODO_SOLO_INTRANT:
-        return False, "v6.0 Intrant: no se pueden agregar otros clientes"
+        return False, "v6.1 Intrant: no se pueden agregar otros clientes"
     clientes = cargar_clientes()
     # Verificar que no exista un cliente con el mismo nombre
     for c in clientes:
@@ -1910,7 +1958,7 @@ def agregar_cliente(cliente):
 def actualizar_cliente(cliente_id, datos_actualizados):
     """Actualiza un cliente existente"""
     if MODO_SOLO_INTRANT and (cliente_id or '').strip().lower() != CLIENTE_ID_UNICO:
-        return False, "v6.0 Intrant: solo se puede editar Intrant"
+        return False, "v6.1 Intrant: solo se puede editar Intrant"
     clientes = cargar_clientes()
     for i, cliente in enumerate(clientes):
         if cliente.get('id') == cliente_id:
@@ -1927,9 +1975,9 @@ def actualizar_cliente(cliente_id, datos_actualizados):
 def eliminar_cliente(cliente_id):
     """Elimina un cliente de la lista"""
     if (cliente_id or '').strip().lower() == CLIENTE_ID_UNICO:
-        return False, "No se puede eliminar Intrant (cliente único v6.0)"
+        return False, "No se puede eliminar Intrant (cliente único v6.1)"
     if MODO_SOLO_INTRANT:
-        return False, "v6.0 Intrant: no hay otros clientes que eliminar"
+        return False, "v6.1 Intrant: no hay otros clientes que eliminar"
     clientes = cargar_clientes()
     clientes_filtrados = [c for c in clientes if c.get('id') != cliente_id]
     if len(clientes_filtrados) == len(clientes):
@@ -1939,7 +1987,7 @@ def eliminar_cliente(cliente_id):
     return False, "Error eliminando cliente"
 
 def obtener_clientes_activos():
-    """Retorna clientes activos. v6.0: solo Intrant (nunca recrea EDESUR)."""
+    """Retorna clientes activos. v6.1: solo Intrant (nunca recrea EDESUR)."""
     if MODO_SOLO_INTRANT:
         asegurar_modo_solo_intrant()
         clientes = cargar_clientes()
@@ -2325,7 +2373,7 @@ def _brevo_smtp_login(brevo_config):
     return smtp_user, smtp_server, smtp_port
 
 
-def enviar_brevo_cliente(cliente, termino_encontrado, resumen_completo, nombre_video, video_path=None, info_medio="", terminos_detectados=[], video_url=None, video_url_bunny=None, video_url_r2=None, transcripcion_segmento=""):
+def enviar_brevo_cliente(cliente, termino_encontrado, resumen_completo, nombre_video, video_path=None, info_medio="", terminos_detectados=[], video_url=None, video_url_bunny=None, video_url_r2=None, transcripcion_segmento="", tipo_archivo="Video"):
     """Envía correo usando Brevo SMTP con credenciales del cliente (igual que transmistral2.py)"""
     func_name = "enviar_brevo_cliente"
     
@@ -2369,8 +2417,10 @@ def enviar_brevo_cliente(cliente, termino_encontrado, resumen_completo, nombre_v
             video_url_bunny=video_url_bunny,
             video_url_r2=video_url_r2,
             cliente_nombre=cliente,
+            tipo_archivo=tipo_archivo,
         )
         
+        _media_label = "audio" if str(tipo_archivo).lower() == "audio" else "video"
         # Texto plano: solo R2 (Cloudinary/Bunny omitidos por ahora)
         _arch_plano_lines = archivo_broadcast_lineas_correo_plano(nombre_video)
         text_content = f"""
@@ -2381,8 +2431,8 @@ Medio: {info_medio}
 
 {resumen_completo}
 
-=== ENLACE DEL VIDEO ===
-Video (Cloudflare R2): {video_url_r2 or 'No disponible'}
+=== ENLACE DEL {_media_label.upper()} ===
+{_media_label.capitalize()} (Cloudflare R2): {video_url_r2 or 'No disponible'}
 
 ---
 Sistema de Análisis de Videos - {cliente_nombre}
@@ -4363,7 +4413,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                     [termino_encontrado], video_url,
                     video_url_bunny=video_url_bunny,
                     video_url_r2=video_url_r2,
-                    transcripcion_segmento=transcripcion_segmento
+                    transcripcion_segmento=transcripcion_segmento,
+                    tipo_archivo=tipo_archivo,
                 )
                 resultados['brevo'] = (exito, msg)
                 if exito:
@@ -4418,8 +4469,9 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                 exito_video = False
                 msg_video = "Sin video"
                 if clip_path and os.path.exists(clip_path):
+                    _clip_ext_gd = os.path.splitext(clip_path)[1] or ".mp4"
                     exito_video, msg_video, link_drive_video_coincidencia = enviar_gdrive_cliente(
-                        cliente, clip_path, f"{nombre_base_gdrive}.mp4"
+                        cliente, clip_path, f"{nombre_base_gdrive}{_clip_ext_gd}"
                     )
                 else:
                     exito_video = False
@@ -5733,7 +5785,9 @@ def subir_video_r2(video_path, termino="", timestamp=None, r2_cfg=None):
 
     key = f"{folder}/{remote}".lstrip("/")
     try:
-        url, uploaded_key = r2_storage.upload_local_file(video_path, key)
+        url, uploaded_key = r2_storage.upload_local_file(
+            video_path, key, content_type=content_type_por_extension(video_path)
+        )
         log_info(f"✅ R2: {uploaded_key}", func_name)
         return url, f"Video subido a R2 ({uploaded_key})"
     except Exception as e:
@@ -6296,7 +6350,7 @@ TRANSCRIPCIÓN COMPLETA:
 {transcripcion_completa}
 
 ===============================================
-GENERADO POR: Video Analyzer IA v6.0
+GENERADO POR: Video Analyzer IA v6.1
 ===============================================
 """
             
@@ -7038,7 +7092,7 @@ def generar_md_sesion_coincidencias(
         # ============================
         md.append(f"# 🎯 Reporte de Sesión - Coincidencias Detectadas")
         md.append(f"")
-        md.append(f"> **Video Analyzer IA v6.0** | Sesión: {fecha_legible}")
+        md.append(f"> **Video Analyzer IA v6.1** | Sesión: {fecha_legible}")
         md.append(f"")
         md.append(f"---")
         md.append(f"")
@@ -7223,7 +7277,7 @@ def generar_md_sesion_coincidencias(
         # ============================
         # PIE
         # ============================
-        md.append(f"_Reporte generado automáticamente por Video Analyzer IA v6.0 - {fecha_legible}_")
+        md.append(f"_Reporte generado automáticamente por Video Analyzer IA v6.1 - {fecha_legible}_")
         
         # === ESCRIBIR ARCHIVO ===
         contenido_final = "\n".join(md)
@@ -7720,8 +7774,12 @@ def crear_plantilla_email_html(
     video_url_bunny=None,
     video_url_r2=None,
     cliente_nombre=None,
+    tipo_archivo="Video",
 ):
     """Crea una plantilla HTML moderna y elegante para el correo de coincidencia"""
+    es_audio = str(tipo_archivo).lower() == "audio"
+    media_label = "Audio" if es_audio else "Video"
+    media_icon = "🎧" if es_audio else "🎬"
     marca = _marca_alerta_medios(cliente_nombre)
     titulo_sistema = f"Sistema de Alerta de Medios de {marca}"
     _vid_leg, _vid_ref = archivo_broadcast_legible_y_referencia(nombre_video)
@@ -7808,9 +7866,9 @@ def crear_plantilla_email_html(
 
     enlaces_obligatorios_html = f"""
         <div style="margin: 28px 0; padding: 22px; background: #fff; border-radius: 12px; border: 2px solid {primary_color};">
-            <h3 style="margin: 0 0 14px 0; color: {primary_color}; font-size: 18px;">🔗 Enlace del video</h3>
+            <h3 style="margin: 0 0 14px 0; color: {primary_color}; font-size: 18px;">🔗 Enlace del {media_label.lower()}</h3>
             <p style="margin: 0 0 12px 0; color: #6c757d; font-size: 13px;">
-              Video alojado en Cloudflare R2.
+              {media_label} alojado en Cloudflare R2.
             </p>
             <table style="width:100%;border-collapse:collapse;font-size:14px;">
               {_fila_enlace("Cloudflare R2", v_r2_raw, vr2_esc, "#e65100")}
@@ -7824,7 +7882,7 @@ def crear_plantilla_email_html(
         play_intro_section = f"""
         <div style="text-align: center; margin: 30px 0;">
             <a href="{vr2_esc}" target="_blank" style="background: linear-gradient(135deg, #f57c00 0%, #e65100 100%); border: none; border-radius: 50px; padding: 15px 30px; color: white; font-size: 18px; font-weight: 600; cursor: pointer; transition: all 0.3s ease; display: inline-flex; align-items: center; gap: 12px; box-shadow: 0 4px 15px rgba(230, 81, 0, 0.35); text-decoration: none;">
-                ▶️ Reproducir Video de Coincidencia
+                ▶️ Reproducir {media_label} de Coincidencia
             </a>
         </div>
         """
@@ -7834,10 +7892,35 @@ def crear_plantilla_email_html(
     # Reproductor y botones: solo R2
     video_section = ""
     if v_r2_raw:
-        video_section = f"""
+        if es_audio:
+            video_section = f"""
         <div style="margin: 30px 0; text-align: center;">
             <h3 style="color: {primary_color}; margin: 0 0 20px 0; font-size: 20px; display: flex; align-items: center; justify-content: center;">
-                <span style="margin-right: 10px;">🎬</span>
+                <span style="margin-right: 10px;">{media_icon}</span>
+                Audio de la Coincidencia
+            </h3>
+            
+            <div style="max-width: 650px; margin: 0 auto; padding: 20px; background: linear-gradient(135deg, #f8f9fa 0%, #e9ecef 100%); border-radius: 12px; border-left: 4px solid {primary_color};">
+                <audio id="main-audio" style="width: 100%;" controls preload="metadata">
+                    <source src="{vr2_esc}" type="audio/mpeg">
+                    Tu navegador no soporta la reproducción de audio.
+                </audio>
+            </div>
+            
+                <div style="margin-top: 15px; padding: 20px; background: linear-gradient(135deg, #f8f9fa 0%, #e9ecef 100%); border-radius: 12px; border-left: 4px solid {primary_color};">
+                <div style="font-weight: 600; color: #495057; margin-bottom: 4px; font-size: 16px;">{nombre_video_display_esc}</div>
+                {bloque_archivo_tecnico}
+                <div style="color: #6c757d; font-size: 14px; display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap;">
+                    {_badges_join}
+                </div>
+            </div>
+        </div>
+        """
+        else:
+            video_section = f"""
+        <div style="margin: 30px 0; text-align: center;">
+            <h3 style="color: {primary_color}; margin: 0 0 20px 0; font-size: 20px; display: flex; align-items: center; justify-content: center;">
+                <span style="margin-right: 10px;">{media_icon}</span>
                 Video de la Coincidencia
             </h3>
             
@@ -8257,7 +8340,7 @@ def generar_html_resumen_diario(coincidencias, cliente_nombre, corte_label, fech
         <!-- Footer -->
         <div style="background: #343a40; color: white; padding: 20px; border-radius: 0 0 16px 16px; text-align: center;">
             <p style="margin: 4px 0; opacity: 0.8; font-size: 13px;">
-                🤖 Resumen generado automáticamente por Video Analyzer IA v6.0
+                🤖 Resumen generado automáticamente por Video Analyzer IA v6.1
             </p>
             <p style="margin: 4px 0; opacity: 0.6; font-size: 12px;">
                 {datetime.now().strftime('%d/%m/%Y %H:%M:%S')} &middot; {cliente_nombre}
@@ -9019,7 +9102,7 @@ def enviar_clips_a_telegram(clips_generados, resumen, terminos_detectados, video
 📋 *RESUMEN EJECUTIVO:*
 {resumen}
 
-🌐 *Servidor:* Analizador de Videos IA v6.0
+🌐 *Servidor:* Analizador de Videos IA v6.1
 
 ⬇️ *Videos a continuación...*"""
         
@@ -9136,7 +9219,7 @@ def test_telegram_connection():
 
 ✅ Bot conectado correctamente
 ⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-🤖 Analizador de Videos IA v6.0
+🤖 Analizador de Videos IA v6.1
 
 Este es un mensaje de prueba."""
     
@@ -9269,7 +9352,7 @@ def init_session_state():
     except Exception:
         pass
 
-# v6.0: purgar EDESUR/MINERD/Presidencia antes de la UI
+# v6.1: purgar EDESUR/MINERD/Presidencia antes de la UI
 try:
     asegurar_modo_solo_intrant()
 except Exception as _e_solo:
@@ -9531,9 +9614,9 @@ with col5:
     else:
         st.warning("📧 **Brevo** ⚠️\nNo configurado")
     
-st.title("🎬 Análisis Automático de Videos — v6.0 Intrant ✅")
+st.title("🎬 Análisis Automático de Videos y Audios — v6.1 Intrant ✅")
 st.info(
-    f"🧠 **v6.0 Intrant** | Solo cliente **Intrant** (sin EDESUR/MINERD/Presidencia). "
+    f"🧠 **v6.1 Intrant** | Solo cliente **Intrant** (sin EDESUR/MINERD/Presidencia). "
     f"Cadena: Kimi → GLM → Gemini/GPT-4o → DeepSeek. Preferido: **{obtener_etiqueta_motor_sesion()}**. "
     "Lun–vie: horarios de escaneo (sidebar). **06:00–09:00**, **21:00–24:00** y sáb/dom y CDN/TRA: todos."
 )
@@ -13239,6 +13322,41 @@ def es_error_archivo_en_uso(texto_o_exc):
     return any(m in txt for m in markers)
 
 
+def validar_archivo_listo(archivo_path, max_reintentos=3):
+    """Verifica que un archivo de audio/video exista, no esté vacío y sea legible."""
+    for intento in range(max_reintentos):
+        try:
+            if not os.path.exists(archivo_path):
+                if intento < max_reintentos - 1:
+                    time.sleep(5)
+                    continue
+                return False
+            try:
+                with open(archivo_path, "rb") as _probe:
+                    _probe.read(4096)
+            except Exception as e_open:
+                if es_error_archivo_en_uso(e_open):
+                    return "en_uso"
+                if intento < max_reintentos - 1:
+                    time.sleep(5)
+                    continue
+                return False
+            if os.path.getsize(archivo_path) == 0:
+                if intento < max_reintentos - 1:
+                    time.sleep(5)
+                    continue
+                return False
+            return True
+        except Exception as e:
+            if es_error_archivo_en_uso(e):
+                return "en_uso"
+            if intento < max_reintentos - 1:
+                time.sleep(5)
+                continue
+            return False
+    return False
+
+
 def encolar_video_en_uso_fin_ciclo(archivo_path, rel, motivo, cola, mostrar_ui=True):
     """Anota un video en uso para reprocesarlo al final del ciclo (sigue grabando)."""
     if archivo_path and archivo_path not in cola:
@@ -13559,11 +13677,7 @@ def buscar_videos_nuevos_optimizado(procesados, func_name):
             # OPTIMIZACIÓN 1.5: Ignorar carpetas de subclips generados
             es_carpeta_subclips = False
             for file in files:
-                # Patrón de subclips: YYYYMMDD_HHMMSS_termino_XmYYs.mp4
-                if (file.lower().endswith('.mp4') and 
-                    len(file.split('_')) >= 4 and 
-                    file.split('_')[0].isdigit() and 
-                    len(file.split('_')[0]) == 8):  # YYYYMMDD
+                if es_nombre_subclip_generado(file):
                     es_carpeta_subclips = True
                     break
             
@@ -13593,9 +13707,9 @@ def buscar_videos_nuevos_optimizado(procesados, func_name):
             except Exception:
                 pass
             
-            # Procesar archivos MP4 solamente
+            # Procesar videos y audios
             for file in files:
-                if file.lower().endswith(".mp4"):
+                if es_archivo_media(file):
                     path_full = os.path.join(root, file)
                     archivos_escaneados += 1
                     
@@ -13914,6 +14028,7 @@ def escanear_carpeta_completa():
     # Estadísticas
     total_archivos = 0
     videos_encontrados = 0
+    audios_encontrados = 0
     archivos_procesados = 0
     archivos_nuevos = 0
     archivos_muy_pequeños = 0
@@ -13944,11 +14059,7 @@ def escanear_carpeta_completa():
             # Verificar si esta carpeta contiene subclips (archivos con timestamp en el nombre)
             es_carpeta_subclips = False
             for file in files:
-                # Patrón de subclips: YYYYMMDD_HHMMSS_termino_XmYYs.mp4
-                if (file.lower().endswith('.mp4') and 
-                    len(file.split('_')) >= 4 and 
-                    file.split('_')[0].isdigit() and 
-                    len(file.split('_')[0]) == 8):  # YYYYMMDD
+                if es_nombre_subclip_generado(file):
                     es_carpeta_subclips = True
                     break
             
@@ -13966,52 +14077,54 @@ def escanear_carpeta_completa():
                 continue
             
             for file in files:
-                if file.lower().endswith(".mp4"):
-                    total_archivos += 1
-                    path_full = os.path.join(root, file)
-                    rel_path = os.path.relpath(path_full, CARPETA_VIDEOS)
-                    
-                    # Contar videos MP4
-                    if file.lower().endswith('.mp4'):
-                        videos_encontrados += 1
-                    
-                    # Verificar tamaño (sin dejar videos eternos bajo el umbral)
-                    try:
-                        file_size = os.path.getsize(path_full)
-                        if file_size < TAMANO_MINIMO_BYTES:
-                            accion_peq = resolver_video_bajo_umbral(path_full, file_size, mostrar_ui=False)
-                            if accion_peq == "esperar":
-                                archivos_muy_pequeños += 1
-                                continue
-                            if accion_peq == "eliminado":
-                                continue
-                            # procesar: contar como candidato normal
-                    except Exception:
-                        continue
-                    
-                    # Verificar si ya fue procesado
-                    # También verificar solo el nombre del archivo (sin ruta) por compatibilidad
-                    nombre_archivo_solo = os.path.basename(rel_path)
-                    if rel_path in procesados or nombre_archivo_solo in procesados:
-                        archivos_procesados += 1
-                        parent_name = os.path.basename(os.path.dirname(os.path.abspath(path_full))).lower()
-                        if parent_name != "procesados" and os.path.isfile(path_full):
-                            mover_video_origen_a_carpeta_procesados(path_full, mostrar_ui=False)
-                    elif es_archivo_fallido(rel_path) or es_archivo_fallido(nombre_archivo_solo):
-                        pass
+                if not es_archivo_media(file):
+                    continue
+                total_archivos += 1
+                path_full = os.path.join(root, file)
+                rel_path = os.path.relpath(path_full, CARPETA_VIDEOS)
+                
+                if es_archivo_video(file):
+                    videos_encontrados += 1
+                elif es_archivo_audio(file):
+                    audios_encontrados += 1
+                
+                # Verificar tamaño (sin dejar archivos eternos bajo el umbral)
+                try:
+                    file_size = os.path.getsize(path_full)
+                    if file_size < TAMANO_MINIMO_BYTES:
+                        accion_peq = resolver_video_bajo_umbral(path_full, file_size, mostrar_ui=False)
+                        if accion_peq == "esperar":
+                            archivos_muy_pequeños += 1
+                            continue
+                        if accion_peq == "eliminado":
+                            continue
+                        # procesar: contar como candidato normal
+                except Exception:
+                    continue
+                
+                # Verificar si ya fue procesado
+                # También verificar solo el nombre del archivo (sin ruta) por compatibilidad
+                nombre_archivo_solo = os.path.basename(rel_path)
+                if rel_path in procesados or nombre_archivo_solo in procesados:
+                    archivos_procesados += 1
+                    parent_name = os.path.basename(os.path.dirname(os.path.abspath(path_full))).lower()
+                    if parent_name != "procesados" and os.path.isfile(path_full):
+                        mover_video_origen_a_carpeta_procesados(path_full, mostrar_ui=False)
+                elif es_archivo_fallido(rel_path) or es_archivo_fallido(nombre_archivo_solo):
+                    pass
+                else:
+                    ok_horario, motivo_horario = video_pasa_filtro_escaneo_horario(path_full)
+                    if ok_horario:
+                        archivos_nuevos += 1
                     else:
-                        ok_horario, motivo_horario = video_pasa_filtro_escaneo_horario(path_full)
-                        if ok_horario:
-                            archivos_nuevos += 1
-                        else:
-                            archivos_fuera_horario += 1
-                            archivos_fuera_horario_lista.append((rel_path, motivo_horario))
-                            eliminar_video_fuera_horario(path_full, motivo_horario, mostrar_ui=False)
-                    
-                    # Actualizar progreso cada 10 archivos
-                    if total_archivos % 10 == 0:
-                        progress_bar.progress(min(0.9, total_archivos / 100), 
-                                            text=f"Escaneados {total_archivos} archivos...")
+                        archivos_fuera_horario += 1
+                        archivos_fuera_horario_lista.append((rel_path, motivo_horario))
+                        eliminar_video_fuera_horario(path_full, motivo_horario, mostrar_ui=False)
+                
+                # Actualizar progreso cada 10 archivos
+                if total_archivos % 10 == 0:
+                    progress_bar.progress(min(0.9, total_archivos / 100), 
+                                        text=f"Escaneados {total_archivos} archivos...")
         
         progress_bar.progress(1.0, text="Escaneo completado")
         
@@ -14024,6 +14137,7 @@ def escanear_carpeta_completa():
         with col1:
             st.metric("📁 Total Archivos", total_archivos)
             st.metric("🎞️ Videos", videos_encontrados)
+            st.metric("🎧 Audios", audios_encontrados)
         
         with col2:
             st.metric("✅ Ya Procesados", archivos_procesados)
@@ -14148,33 +14262,34 @@ def escanear_carpeta_completa():
                 continue
             
             for file in files:
-                if file.lower().endswith(".mp4"):
-                    path_full = os.path.join(root, file)
-                    rel_path = os.path.relpath(path_full, CARPETA_VIDEOS)
-                    try:
-                        file_size = os.path.getsize(path_full)
-                        nombre_archivo_solo = os.path.basename(rel_path)
-                        if (
-                            file_size >= TAMANO_MINIMO_BYTES
-                            and rel_path not in procesados
-                            and nombre_archivo_solo not in procesados
-                            and not es_archivo_fallido(rel_path)
-                            and not es_archivo_fallido(nombre_archivo_solo)
-                        ):
-                            ok_horario, _motivo_h = video_pasa_filtro_escaneo_horario(path_full)
-                            if ok_horario:
-                                archivos_nuevos_lista.append(rel_path)
-                        elif file_size < TAMANO_MINIMO_BYTES:
-                            archivos_muy_pequenos_lista.append(rel_path)
-                    except Exception:
-                        continue
+                if not es_archivo_media(file):
+                    continue
+                path_full = os.path.join(root, file)
+                rel_path = os.path.relpath(path_full, CARPETA_VIDEOS)
+                try:
+                    file_size = os.path.getsize(path_full)
+                    nombre_archivo_solo = os.path.basename(rel_path)
+                    if (
+                        file_size >= TAMANO_MINIMO_BYTES
+                        and rel_path not in procesados
+                        and nombre_archivo_solo not in procesados
+                        and not es_archivo_fallido(rel_path)
+                        and not es_archivo_fallido(nombre_archivo_solo)
+                    ):
+                        ok_horario, _motivo_h = video_pasa_filtro_escaneo_horario(path_full)
+                        if ok_horario:
+                            archivos_nuevos_lista.append(rel_path)
+                    elif file_size < TAMANO_MINIMO_BYTES:
+                        archivos_muy_pequenos_lista.append(rel_path)
+                except Exception:
+                    continue
         
         # Mostrar detalles de archivos nuevos
         if archivos_nuevos > 0:
             with st.expander("🆕 Ver archivos nuevos"):
                 if archivos_nuevos_lista:
                     for archivo in sorted(archivos_nuevos_lista):
-                        icono = "🎞️"
+                        icono = icono_tipo_archivo(archivo)
                         st.text(f"{icono} {archivo}")
         
         # Mostrar lista de omitidos por tamaño mínimo
@@ -14205,6 +14320,7 @@ def escanear_carpeta_completa():
         return {
             'total_archivos': total_archivos,
             'total_videos': videos_encontrados,
+            'total_audios': audios_encontrados,
             'archivos_procesados': archivos_procesados,
             'archivos_nuevos': archivos_nuevos,
             'archivos_muy_pequeños': archivos_muy_pequeños,
@@ -14471,21 +14587,28 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                     eliminar_video_fuera_horario(archivo_path, motivo_horario_loop)
                     continue
 
-                # Detectar tipo de archivo (solo videos)
-                es_video = archivo_path.lower().endswith('.mp4')
-            
-                # Icono para videos
-                icono = "🎞️"
-                tipo_archivo = "Video"
+                if not es_archivo_media(archivo_path):
+                    log_warning(f"Tipo de archivo no soportado, omitido: {rel}", func_name)
+                    continue
+
+                es_video = es_archivo_video(archivo_path)
+                es_audio = es_archivo_audio(archivo_path)
+                icono = icono_tipo_archivo(archivo_path)
+                tipo_archivo = tipo_archivo_desde_path(archivo_path)
+                ext_registro = _extension_archivo(archivo_path).lstrip(".")
             
                 with current_video_container.container():
                     st.info(f"**{i+1}/{total_pasada}**{etiqueta_pasada} — {icono} Procesando: `{rel}`")
                     st.markdown(f"### {icono} Procesando {tipo_archivo} ({i+1}/{total_pasada}){etiqueta_pasada}: `{rel}`")
                     progress_bar = st.progress(0, text=f"Iniciando... ({i+1}/{total_pasada})")
             
-                # Configurar rutas para videos MP4
-                audio_path = archivo_path.replace(".mp4", ".wav")
-                md_path = archivo_path.replace(".mp4", "_streaming.md")
+                if es_video:
+                    audio_path = archivo_path.replace(".mp4", ".wav")
+                    md_path = archivo_path.replace(".mp4", "_streaming.md")
+                else:
+                    base_src, _ = os.path.splitext(archivo_path)
+                    audio_path = archivo_path
+                    md_path = base_src + "_streaming.md"
             
                 dur_total = obtener_duracion(archivo_path)
 
@@ -14497,9 +14620,9 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         req_m = DURACION_MINIMA_SEGUNDOS_PROCESAR // 60
                         req_s = DURACION_MINIMA_SEGUNDOS_PROCESAR % 60
                         msg = (
-                            f"⏭️ **SALTANDO video corto:** `{rel}` — Duración: {minutos}:{segundos:02d} "
+                            f"⏭️ **SALTANDO {tipo_archivo.lower()} corto:** `{rel}` — Duración: {minutos}:{segundos:02d} "
                             f"(mínimo configurado: {req_m}:{req_s:02d}). "
-                            f"Para analizar todos los videos: `VIDEO_DURACION_MINIMA_SEGUNDOS=0` en `.env`."
+                            f"Para analizar todos los archivos: `VIDEO_DURACION_MINIMA_SEGUNDOS=0` en `.env`."
                         )
                         st.warning(msg)
                         log_info(
@@ -14509,8 +14632,8 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         registrar_archivo_procesado(
                             os.path.basename(archivo_path),
                             [],
-                            f"Video saltado: duración menor a {DURACION_MINIMA_SEGUNDOS_PROCESAR}s",
-                            "mp4",
+                            f"{tipo_archivo} saltado: duración menor a {DURACION_MINIMA_SEGUNDOS_PROCESAR}s",
+                            ext_registro,
                         )
                         st.session_state.videos_procesados += 1
                         continue
@@ -14654,7 +14777,10 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                     return False
         
                 # Ejecutar procesamiento con reintentos
-                resultado_audio = procesar_audio_con_reintentos(archivo_path, audio_path)
+                if es_video:
+                    resultado_audio = procesar_audio_con_reintentos(archivo_path, audio_path)
+                else:
+                    resultado_audio = validar_archivo_listo(archivo_path)
                 if resultado_audio == "en_uso":
                     encolar_video_en_uso_fin_ciclo(
                         archivo_path,
@@ -14731,7 +14857,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         f.write(f"Fecha creación: {datetime.now().isoformat()}\n")
                         f.write(f"Archivo origen: {rel} ({tipo_archivo})\n")
                         f.write(f"Términos buscados: {', '.join(terminos_nombres)}\n")
-                        f.write(f"Generado por: Video Analyzer IA v6.0\n")
+                        f.write(f"Generado por: Video Analyzer IA v6.1\n")
             
                 # ========== GUARDAR TRANSCRIPCIÓN COMPLETA DEL VIDEO ==========
                 transcripcion_completa_path = os.path.join(archivo_main_dir, "TRANSCRIPCION_COMPLETA.txt")
@@ -14740,9 +14866,9 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         # Extraer nombres de términos (soporta dict y string)
                         terminos_nombres_transcripcion = [t.get('termino', str(t)) if isinstance(t, dict) else str(t) for t in terminos]
                         with open(transcripcion_completa_path, "w", encoding="utf-8") as f:
-                            f.write(f"📝 TRANSCRIPCIÓN COMPLETA DEL VIDEO\n")
+                            f.write(f"📝 TRANSCRIPCIÓN COMPLETA DEL {tipo_archivo.upper()}\n")
                             f.write(f"{'='*80}\n\n")
-                            f.write(f"📹 VIDEO: {rel}\n")
+                            f.write(f"{'🎧' if es_audio else '📹'} {tipo_archivo.upper()}: {rel}\n")
                             f.write(f"📅 FECHA DE ANÁLISIS: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
                             f.write(f"🧠 MOTOR DE TRANSCRIPCIÓN: {api_usada}\n")
                             if dur_total is not None:
@@ -14762,7 +14888,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                             f.write(f"- Total de palabras: {len(transcripcion_mistral.split())}\n")
                             f.write(f"- Total de caracteres: {len(transcripcion_mistral)}\n")
                             f.write(f"\n{'='*80}\n")
-                            f.write(f"✅ Generado automáticamente por Video Analyzer IA v6.0\n")
+                            f.write(f"✅ Generado automáticamente por Video Analyzer IA v6.1\n")
                     
                         log_info(f"✅ Transcripción completa guardada: {transcripcion_completa_path}", func_name)
                         if not mostrar_solo_relevantes:
@@ -15187,8 +15313,9 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                             log_warning(f"⚠️ No se pudo obtener duración del video: {e}", func_name)
                             log_info("  - Continuando con el clip asumiendo que hay suficiente duración", func_name)
                 
-                        # Generar clip de video MP4
-                        clip_name = f"{ts}_{termino}_{m}m{s:02d}s.mp4"
+                        # Generar clip (video MP4 o audio MP3)
+                        _clip_ext = ".mp3" if es_audio else ".mp4"
+                        clip_name = f"{ts}_{termino}_{m}m{s:02d}s{_clip_ext}"
                         clip_path = os.path.join(clip_dir, clip_name)
                         _clip_disk_path = clip_path
                 
@@ -15196,29 +15323,48 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         buffer_anterior_real = momento_termino - inicio
                         buffer_posterior_real = fin_clip - momento_termino
                 
-                        st.success(f"🎬 Generando clip inteligente de {duracion_clip_real:.1f}s para '{termino}'")
+                        if es_audio:
+                            st.success(f"🎧 Generando clip de audio de {duracion_clip_real:.1f}s para '{termino}'")
+                        else:
+                            st.success(f"🎬 Generando clip inteligente de {duracion_clip_real:.1f}s para '{termino}'")
                         st.info(f"📊 Segmento: {inicio:.1f}s - {fin_clip:.1f}s | Antes: {buffer_anterior_real:.1f}s | Después: {buffer_posterior_real:.1f}s")
                         st.info(f"💡 {razon_segmento}")
                     
-                        # Comando para recortar video con duración exacta determinada por GPT-4o
                         _ffcut = _ruta_ejecutable_ffmpeg()
                         if not _ffcut:
                             raise RuntimeError("ffmpeg no encontrado; no se puede generar el clip.")
-                        cmd = [
-                            _ffcut,
-                            "-y",
-                            "-ss",
-                            str(inicio),
-                            "-t",
-                            str(duracion_clip_real),
-                            "-i",
-                            archivo_path,
-                            "-c:v",
-                            "libx264",
-                            "-c:a",
-                            "aac",
-                            clip_path,
-                        ]
+                        if es_audio:
+                            cmd = [
+                                _ffcut,
+                                "-y",
+                                "-ss",
+                                str(inicio),
+                                "-t",
+                                str(duracion_clip_real),
+                                "-i",
+                                archivo_path,
+                                "-acodec",
+                                "libmp3lame",
+                                "-b:a",
+                                "128k",
+                                clip_path,
+                            ]
+                        else:
+                            cmd = [
+                                _ffcut,
+                                "-y",
+                                "-ss",
+                                str(inicio),
+                                "-t",
+                                str(duracion_clip_real),
+                                "-i",
+                                archivo_path,
+                                "-c:v",
+                                "libx264",
+                                "-c:a",
+                                "aac",
+                                clip_path,
+                            ]
                 
                         try:
                             subprocess.run(
@@ -15348,7 +15494,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                                 st.info(f"⭐ Término prioritario '{termino}': Verificación opcional")
                     
                             # Extraer audio del clip para verificación
-                            clip_audio_path = clip_path.replace(".mp4", "_verify.wav")
+                            clip_audio_path = os.path.splitext(clip_path)[0] + "_verify.wav"
                             _ffv = _ruta_ejecutable_ffmpeg()
                             if not _ffv:
                                 raise RuntimeError("ffmpeg no encontrado")
@@ -15648,7 +15794,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                             continue
 
                         # Guardar transcripción en archivo TXT (ruta física del .mp4, aunque no se adjunte en envíos)
-                        txt_path = _clip_disk_path.replace(".mp4", ".txt")
+                        txt_path = os.path.splitext(_clip_disk_path)[0] + ".txt"
                     
                         buffer_antes_real = max(0.0, float(mejor_timestamp['start']) - float(inicio))
                         buffer_despues_real = max(0.0, float(fin_clip) - float(mejor_timestamp['start']))
@@ -16768,7 +16914,7 @@ with tab4:
         st.markdown("### 🏢 Entidades y Rutas de Envío")
     with col_header2:
         if MODO_SOLO_INTRANT:
-            st.caption("v6.0: solo Intrant")
+            st.caption("v6.1: solo Intrant")
         elif st.button("➕ Nueva Entidad", type="primary", key="btn_abrir_nueva"):
             st.session_state['mostrar_form_nueva'] = not st.session_state.get('mostrar_form_nueva', False)
     

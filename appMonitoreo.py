@@ -510,11 +510,10 @@ for dll in glob.glob(os.path.join(torch_lib, "torch_cuda*.dll")):
         pass
 
 # === CONFIGURACIÓN ===
-# Salida por defecto: carpeta "videos procesados" junto a este script (ruta absoluta).
-# Ej.: C:\Users\...\grabaciones\videos procesados — no depende del directorio de trabajo actual.
+# Entrada y salida: D:\videos procesados (grabaciones + clips/procesados).
+# Sobreescribible con CARPETA_VIDEOS / CARPETA_PROCESADOS en .env.
 _DIR_SCRIPT = Path(__file__).parent.resolve()
-_CARPETA_BASE = _DIR_SCRIPT / "videos procesados"
-_CARPETA_PROCESADOS_DEFAULT = str(_CARPETA_BASE.resolve())
+_CARPETA_PROCESADOS_DEFAULT = r"D:\videos procesados"
 CARPETA_VIDEOS = os.getenv('CARPETA_VIDEOS', _CARPETA_PROCESADOS_DEFAULT)
 CARPETA_PROCESADOS = os.getenv('CARPETA_PROCESADOS', _CARPETA_PROCESADOS_DEFAULT)
 
@@ -542,8 +541,8 @@ CLOUDINARY_CONFIG = os.path.join(CARPETA_PROCESADOS, "cloudinary_config.json")  
 BUNNY_CONFIG = os.path.join(CARPETA_PROCESADOS, "bunny_config.json")  # Configuración de Bunny.net Storage
 CACHE_ESCANEO = os.path.join(CARPETA_PROCESADOS, "cache_escaneo.json")  # Caché de archivos escaneados
 CLIENTES_CONFIG = str(_DIR_SCRIPT / "clientes_config.json")
-# v6.1 Intrant: un solo cliente. Evita reaparición de EDESUR/MINERD/Presidencia y correos ajenos.
-APP_VERSION = "6.1"
+# v6.3 Intrant: un solo cliente. Evita reaparición de EDESUR/MINERD/Presidencia y correos ajenos.
+APP_VERSION = "6.3"
 MODO_SOLO_INTRANT = True
 CLIENTE_ID_UNICO = "intrant"
 TERMINOS_INTRANT_CANONICOS = (
@@ -1836,7 +1835,7 @@ def _enviar_correo_autosemana_aviso(asunto, cuerpo_texto, cliente=None):
 
 
 def obtener_cliente_default():
-    """Compat: ya no devuelve EDESUR. En v6.1+ es Intrant."""
+    """Compat: ya no devuelve EDESUR. En v6.3+ es Intrant."""
     c = None
     try:
         if os.path.exists(CLIENTES_CONFIG):
@@ -1851,7 +1850,7 @@ def obtener_cliente_default():
 
 
 def obtener_cliente_en_analisis():
-    """Cliente de monitoreo: siempre Intrant en v6.1. Canales con credenciales quedan activos."""
+    """Cliente de monitoreo: siempre Intrant en v6.3. Canales con credenciales quedan activos."""
     if MODO_SOLO_INTRANT:
         c = obtener_cliente_por_id(CLIENTE_ID_UNICO) or obtener_cliente_default()
         if c:
@@ -1944,7 +1943,7 @@ def crear_cliente_nuevo(nombre, color='#4CAF50'):
 def agregar_cliente(cliente):
     """Agrega un nuevo cliente a la lista"""
     if MODO_SOLO_INTRANT:
-        return False, "v6.1 Intrant: no se pueden agregar otros clientes"
+        return False, "v6.3 Intrant: no se pueden agregar otros clientes"
     clientes = cargar_clientes()
     # Verificar que no exista un cliente con el mismo nombre
     for c in clientes:
@@ -1958,7 +1957,7 @@ def agregar_cliente(cliente):
 def actualizar_cliente(cliente_id, datos_actualizados):
     """Actualiza un cliente existente"""
     if MODO_SOLO_INTRANT and (cliente_id or '').strip().lower() != CLIENTE_ID_UNICO:
-        return False, "v6.1 Intrant: solo se puede editar Intrant"
+        return False, "v6.3 Intrant: solo se puede editar Intrant"
     clientes = cargar_clientes()
     for i, cliente in enumerate(clientes):
         if cliente.get('id') == cliente_id:
@@ -1975,9 +1974,9 @@ def actualizar_cliente(cliente_id, datos_actualizados):
 def eliminar_cliente(cliente_id):
     """Elimina un cliente de la lista"""
     if (cliente_id or '').strip().lower() == CLIENTE_ID_UNICO:
-        return False, "No se puede eliminar Intrant (cliente único v6.1)"
+        return False, "No se puede eliminar Intrant (cliente único v6.3)"
     if MODO_SOLO_INTRANT:
-        return False, "v6.1 Intrant: no hay otros clientes que eliminar"
+        return False, "v6.3 Intrant: no hay otros clientes que eliminar"
     clientes = cargar_clientes()
     clientes_filtrados = [c for c in clientes if c.get('id') != cliente_id]
     if len(clientes_filtrados) == len(clientes):
@@ -1987,7 +1986,7 @@ def eliminar_cliente(cliente_id):
     return False, "Error eliminando cliente"
 
 def obtener_clientes_activos():
-    """Retorna clientes activos. v6.1: solo Intrant (nunca recrea EDESUR)."""
+    """Retorna clientes activos. v6.3: solo Intrant (nunca recrea EDESUR)."""
     if MODO_SOLO_INTRANT:
         asegurar_modo_solo_intrant()
         clientes = cargar_clientes()
@@ -6350,7 +6349,7 @@ TRANSCRIPCIÓN COMPLETA:
 {transcripcion_completa}
 
 ===============================================
-GENERADO POR: Video Analyzer IA v6.1
+GENERADO POR: Video Analyzer IA v6.3
 ===============================================
 """
             
@@ -7092,7 +7091,7 @@ def generar_md_sesion_coincidencias(
         # ============================
         md.append(f"# 🎯 Reporte de Sesión - Coincidencias Detectadas")
         md.append(f"")
-        md.append(f"> **Video Analyzer IA v6.1** | Sesión: {fecha_legible}")
+        md.append(f"> **Video Analyzer IA v6.3** | Sesión: {fecha_legible}")
         md.append(f"")
         md.append(f"---")
         md.append(f"")
@@ -7277,7 +7276,7 @@ def generar_md_sesion_coincidencias(
         # ============================
         # PIE
         # ============================
-        md.append(f"_Reporte generado automáticamente por Video Analyzer IA v6.1 - {fecha_legible}_")
+        md.append(f"_Reporte generado automáticamente por Video Analyzer IA v6.3 - {fecha_legible}_")
         
         # === ESCRIBIR ARCHIVO ===
         contenido_final = "\n".join(md)
@@ -8340,7 +8339,7 @@ def generar_html_resumen_diario(coincidencias, cliente_nombre, corte_label, fech
         <!-- Footer -->
         <div style="background: #343a40; color: white; padding: 20px; border-radius: 0 0 16px 16px; text-align: center;">
             <p style="margin: 4px 0; opacity: 0.8; font-size: 13px;">
-                🤖 Resumen generado automáticamente por Video Analyzer IA v6.1
+                🤖 Resumen generado automáticamente por Video Analyzer IA v6.3
             </p>
             <p style="margin: 4px 0; opacity: 0.6; font-size: 12px;">
                 {datetime.now().strftime('%d/%m/%Y %H:%M:%S')} &middot; {cliente_nombre}
@@ -9102,7 +9101,7 @@ def enviar_clips_a_telegram(clips_generados, resumen, terminos_detectados, video
 📋 *RESUMEN EJECUTIVO:*
 {resumen}
 
-🌐 *Servidor:* Analizador de Videos IA v6.1
+🌐 *Servidor:* Analizador de Videos IA v6.3
 
 ⬇️ *Videos a continuación...*"""
         
@@ -9219,7 +9218,7 @@ def test_telegram_connection():
 
 ✅ Bot conectado correctamente
 ⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-🤖 Analizador de Videos IA v6.1
+🤖 Analizador de Videos IA v6.3
 
 Este es un mensaje de prueba."""
     
@@ -9352,7 +9351,7 @@ def init_session_state():
     except Exception:
         pass
 
-# v6.1: purgar EDESUR/MINERD/Presidencia antes de la UI
+# v6.3: purgar EDESUR/MINERD/Presidencia antes de la UI
 try:
     asegurar_modo_solo_intrant()
 except Exception as _e_solo:
@@ -9614,9 +9613,9 @@ with col5:
     else:
         st.warning("📧 **Brevo** ⚠️\nNo configurado")
     
-st.title("🎬 Análisis Automático de Videos y Audios — v6.1 Intrant ✅")
+st.title("🎬 Análisis Automático de Videos y Audios — v6.3 Intrant ✅")
 st.info(
-    f"🧠 **v6.1 Intrant** | Solo cliente **Intrant** (sin EDESUR/MINERD/Presidencia). "
+    f"🧠 **v6.3 Intrant** | Solo cliente **Intrant** (sin EDESUR/MINERD/Presidencia). "
     f"Cadena: Kimi → GLM → Gemini/GPT-4o → DeepSeek. Preferido: **{obtener_etiqueta_motor_sesion()}**. "
     "Lun–vie: horarios de escaneo (sidebar). **06:00–09:00**, **21:00–24:00** y sáb/dom y CDN/TRA: todos."
 )
@@ -13098,6 +13097,14 @@ CANAL_ALIASES = {
     "ACENTO TV": "Acento",
     "CINEVISION": "Cinevision",
     "PANORAMA": "Panorama",
+    "PANORAMA FM": "Panorama",
+    "ZOL": "Zol",
+    "ZOL FM": "Zol",
+    "ZOL 106.5": "Zol",
+    "ZOL1065": "Zol",
+    "Z101": "Z101",
+    "Z 101": "Z101",
+    "ZETA 101": "Z101",
     "TELE SISEMA": "Telesistema",
     "TELEMEDIOS": "Telemedios",
     "CANAL SEIS": "Canal Seis",
@@ -13106,6 +13113,110 @@ CANAL_ALIASES = {
     "RNN": "RNN",
     "FGJ MEDIOS": "FGJ Medios",
 }
+
+# Orden de procesamiento — videos (TV): primero estos, luego el resto.
+CANALES_PRIORIDAD_VIDEO = (
+    "Color Vision",
+    "Telesistema",
+    "Telemicro",
+    "Digital 15",
+    "Teleantillas",
+    "Antena Latina",
+    "Telecentro",
+)
+
+# Orden de procesamiento — audio (radio): primero estos, luego el resto.
+CANALES_PRIORIDAD_AUDIO = (
+    "Zol",
+    "Z101",
+    "Panorama",
+)
+
+# Compat: nombre antiguo
+CANALES_PRIORIDAD_PROCESAMIENTO = CANALES_PRIORIDAD_VIDEO
+
+
+def _canal_desde_ruta(ruta_o_nombre):
+    base = os.path.basename(str(ruta_o_nombre or ""))
+    meta = metadata_emision_archivo(base)
+    canal = (meta.get("canal") or "").strip()
+    if not canal:
+        corto = extraer_nombre_medio_corto_desde_archivo(base)
+        canal = normalizar_canal_programacion(corto) or corto
+    return canal
+
+
+def _match_index_en_lista(canal, lista_prioridad):
+    """Devuelve el índice en lista_prioridad o None."""
+    canal_norm = re.sub(r"\s+", " ", (canal or "").strip()).casefold()
+    canal_compact = canal_norm.replace(" ", "")
+    canal_norm = re.sub(r"\s*\d+p$", "", canal_norm).strip()
+    canal_compact = re.sub(r"\d+p$", "", canal_compact).strip()
+    for i, nombre in enumerate(lista_prioridad):
+        n = nombre.casefold()
+        nc = n.replace(" ", "")
+        if canal_norm == n or canal_compact == nc:
+            return i
+        if n in canal_norm or nc in canal_compact:
+            return i
+    return None
+
+
+def prioridad_match_index(canal, lista_prioridad=None):
+    """Devuelve el índice en la lista de prioridad (video por defecto) o None."""
+    return _match_index_en_lista(canal, lista_prioridad or CANALES_PRIORIDAD_VIDEO)
+
+
+def clave_prioridad_procesamiento(ruta_o_nombre):
+    """
+    Clave de orden de la cola:
+      grupo 0 = videos prioritarios (Color Vision → … → Telecentro)
+      grupo 1 = audios prioritarios (Zol → Z101 → Panorama)
+      grupo 2 = resto de videos y audios
+    """
+    path = str(ruta_o_nombre or "")
+    canal = _canal_desde_ruta(path)
+    nombre = os.path.basename(path).lower()
+    if es_archivo_audio(path):
+        idx = _match_index_en_lista(canal, CANALES_PRIORIDAD_AUDIO)
+        if idx is None:
+            # Reintentar con nombre corto (p. ej. Zol_FM_…)
+            corto = extraer_nombre_medio_corto_desde_archivo(os.path.basename(path))
+            idx = _match_index_en_lista(
+                normalizar_canal_programacion(corto) or corto,
+                CANALES_PRIORIDAD_AUDIO,
+            )
+        if idx is not None:
+            return (1, idx, nombre)
+        return (2, 1, nombre)  # audio no prioritario después de videos restantes
+    # Video (u otro media tratado como video)
+    idx = _match_index_en_lista(canal, CANALES_PRIORIDAD_VIDEO)
+    if idx is None:
+        corto = extraer_nombre_medio_corto_desde_archivo(os.path.basename(path))
+        idx = _match_index_en_lista(
+            normalizar_canal_programacion(corto) or corto,
+            CANALES_PRIORIDAD_VIDEO,
+        )
+    if idx is not None:
+        return (0, idx, nombre)
+    return (2, 0, nombre)  # video no prioritario
+
+
+def prioridad_procesamiento_archivo(ruta_o_nombre):
+    """Compat: índice plano <999 si es prioritario (video o audio)."""
+    grupo, idx, _ = clave_prioridad_procesamiento(ruta_o_nombre)
+    if grupo in (0, 1):
+        return idx
+    return 999
+
+
+def ordenar_archivos_por_prioridad_canales(lista_rutas):
+    """
+    Videos prioritarios → audios prioritarios (Zol, Z101, Panorama) → resto.
+    """
+    if not lista_rutas:
+        return lista_rutas
+    return sorted(lista_rutas, key=clave_prioridad_procesamiento)
 
 
 def cargar_programacion_tv():
@@ -14538,6 +14649,24 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
         st.session_state.procesamiento_en_curso = False
         return
 
+    nuevos = ordenar_archivos_por_prioridad_canales(nuevos)
+    n_prio_v = sum(1 for p in nuevos if clave_prioridad_procesamiento(p)[0] == 0)
+    n_prio_a = sum(1 for p in nuevos if clave_prioridad_procesamiento(p)[0] == 1)
+    n_prio = n_prio_v + n_prio_a
+    log_info(
+        f"Cola ordenada: {n_prio_v} videos prioritarios "
+        f"(Color Vision→…→Telecentro), {n_prio_a} audios prioritarios "
+        f"(Zol→Z101→Panorama), luego {len(nuevos) - n_prio} restantes",
+        func_name,
+    )
+    if n_prio:
+        st.info(
+            f"📌 **Prioridad:** videos Color Vision → Telesistema → Telemicro → Digital 15 → "
+            f"Teleantillas → Antena Latina → Telecentro ({n_prio_v}); "
+            f"luego audios Zol → Z101 → Panorama ({n_prio_a}); "
+            f"después el resto ({len(nuevos) - n_prio})."
+        )
+
     st.success(f"🆕 Encontrados {len(nuevos)} videos nuevos para procesar")
     st.session_state.videos_encontrados += len(nuevos)
     
@@ -14857,7 +14986,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         f.write(f"Fecha creación: {datetime.now().isoformat()}\n")
                         f.write(f"Archivo origen: {rel} ({tipo_archivo})\n")
                         f.write(f"Términos buscados: {', '.join(terminos_nombres)}\n")
-                        f.write(f"Generado por: Video Analyzer IA v6.1\n")
+                        f.write(f"Generado por: Video Analyzer IA v6.3\n")
             
                 # ========== GUARDAR TRANSCRIPCIÓN COMPLETA DEL VIDEO ==========
                 transcripcion_completa_path = os.path.join(archivo_main_dir, "TRANSCRIPCION_COMPLETA.txt")
@@ -14888,7 +15017,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                             f.write(f"- Total de palabras: {len(transcripcion_mistral.split())}\n")
                             f.write(f"- Total de caracteres: {len(transcripcion_mistral)}\n")
                             f.write(f"\n{'='*80}\n")
-                            f.write(f"✅ Generado automáticamente por Video Analyzer IA v6.1\n")
+                            f.write(f"✅ Generado automáticamente por Video Analyzer IA v6.3\n")
                     
                         log_info(f"✅ Transcripción completa guardada: {transcripcion_completa_path}", func_name)
                         if not mostrar_solo_relevantes:
@@ -16376,6 +16505,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         func_name,
                     )
             if nuevos_encontrados:
+                nuevos_encontrados = ordenar_archivos_por_prioridad_canales(nuevos_encontrados)
                 st.success(f"🆕 Detectados {len(nuevos_encontrados)} nuevos. Reiniciando para procesar...")
                 # Forzar siguiente ciclo inmediato.
                 st.session_state.ultimo_procesamiento_continuo = 0
@@ -16914,7 +17044,7 @@ with tab4:
         st.markdown("### 🏢 Entidades y Rutas de Envío")
     with col_header2:
         if MODO_SOLO_INTRANT:
-            st.caption("v6.1: solo Intrant")
+            st.caption("v6.3: solo Intrant")
         elif st.button("➕ Nueva Entidad", type="primary", key="btn_abrir_nueva"):
             st.session_state['mostrar_form_nueva'] = not st.session_state.get('mostrar_form_nueva', False)
     

@@ -2,6 +2,31 @@
 
 ## 📌 Cambios automáticos
 
+- [2026-09-04 07:50] FEAT: Video Analyzer v6.3
+  - Carpeta `D:\videos procesados`; prioridad TV (Color Vision→…→Telecentro) y audio (Zol→Z101→Panorama); MCP Supabase en proyecto.
+
+---
+
+- [2026-09-04 07:45] MOD: prioridad de audio Zol → Z101 → Panorama
+  - En audio: primero Zol, Z101, Panorama; luego el resto. Videos mantienen Color Vision→…→Telecentro.
+
+---
+
+- [2026-09-04 07:40] MOD: prioridad de procesamiento por canal
+  - Primero: Color Vision → Telesistema → Telemicro → Digital 15 → Teleantillas → Antena Latina → Telecentro; luego el resto.
+
+---
+
+- [2026-08-29 00:10] FEAT: MCP Supabase en el proyecto
+  - Añadido `.cursor/mcp.json` con el servidor HTTP de Supabase (docs, account, database, debugging, development, functions, branching).
+
+---
+
+- [2026-08-28 23:05] MOD: carpeta de trabajo → `D:\videos procesados`
+  - Entrada (grabaciones) y salida (clips/procesados) usan `D:\videos procesados` por defecto (`CARPETA_VIDEOS` / `CARPETA_PROCESADOS`).
+
+---
+
 - [2026-08-28 13:45] FEAT: Video Analyzer v6.1
   - Soporte de audio (mp3, wav, m4a, aac, flac): misma lógica que video — transcripción, coincidencias, clip mp3, R2, correo, Telegram, Supabase, Sheets y Drive.
 

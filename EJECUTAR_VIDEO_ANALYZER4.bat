@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
-title Video Analyzer v6.1 Intrant
+title Video Analyzer v6.3 Intrant
 
 echo.
 echo ==============================================
-echo   VIDEO ANALYZER v6.1 Intrant
+echo   VIDEO ANALYZER v6.3 Intrant
 echo   http://localhost:8501
 echo ==============================================
 echo.

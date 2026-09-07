@@ -2,6 +2,21 @@
 
 ## 📌 Cambios automáticos
 
+- [2026-09-07 09:35] FEAT: Video Analyzer v6.8
+  - Informes MD solo coincidencias y tangenciales (con transcripción, fuente y R2); sin cierres de ciclo ni reportes de sesión.
+
+---
+
+- [2026-09-07 09:30] MOD: informes MD solo coincidencias y tangenciales
+  - Analisishoy / informe_general: sin cierres de ciclo ni reportes de sesión. Cada coincidencia lleva tipo, fuente, enlace R2, resumen y transcripción.
+
+---
+
+- [2026-09-04 08:35] MOD: informes MD indican Audio o Video
+  - Analisishoy e `informe_general.md` marcan cada coincidencia con **Tipo de medio: Audio/Video**.
+
+---
+
 - [2026-09-04 07:50] FEAT: Video Analyzer v6.3
   - Carpeta `D:\videos procesados`; prioridad TV (Color Vision→…→Telecentro) y audio (Zol→Z101→Panorama); MCP Supabase en proyecto.
 

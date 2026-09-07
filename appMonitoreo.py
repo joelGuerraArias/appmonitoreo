@@ -541,8 +541,8 @@ CLOUDINARY_CONFIG = os.path.join(CARPETA_PROCESADOS, "cloudinary_config.json")  
 BUNNY_CONFIG = os.path.join(CARPETA_PROCESADOS, "bunny_config.json")  # Configuración de Bunny.net Storage
 CACHE_ESCANEO = os.path.join(CARPETA_PROCESADOS, "cache_escaneo.json")  # Caché de archivos escaneados
 CLIENTES_CONFIG = str(_DIR_SCRIPT / "clientes_config.json")
-# v6.3 Intrant: un solo cliente. Evita reaparición de EDESUR/MINERD/Presidencia y correos ajenos.
-APP_VERSION = "6.3"
+# v6.8 Intrant: un solo cliente. Evita reaparición de EDESUR/MINERD/Presidencia y correos ajenos.
+APP_VERSION = "6.8"
 MODO_SOLO_INTRANT = True
 CLIENTE_ID_UNICO = "intrant"
 TERMINOS_INTRANT_CANONICOS = (
@@ -1835,7 +1835,7 @@ def _enviar_correo_autosemana_aviso(asunto, cuerpo_texto, cliente=None):
 
 
 def obtener_cliente_default():
-    """Compat: ya no devuelve EDESUR. En v6.3+ es Intrant."""
+    """Compat: ya no devuelve EDESUR. En v6.8+ es Intrant."""
     c = None
     try:
         if os.path.exists(CLIENTES_CONFIG):
@@ -1850,7 +1850,7 @@ def obtener_cliente_default():
 
 
 def obtener_cliente_en_analisis():
-    """Cliente de monitoreo: siempre Intrant en v6.3. Canales con credenciales quedan activos."""
+    """Cliente de monitoreo: siempre Intrant en v6.8. Canales con credenciales quedan activos."""
     if MODO_SOLO_INTRANT:
         c = obtener_cliente_por_id(CLIENTE_ID_UNICO) or obtener_cliente_default()
         if c:
@@ -1943,7 +1943,7 @@ def crear_cliente_nuevo(nombre, color='#4CAF50'):
 def agregar_cliente(cliente):
     """Agrega un nuevo cliente a la lista"""
     if MODO_SOLO_INTRANT:
-        return False, "v6.3 Intrant: no se pueden agregar otros clientes"
+        return False, "v6.8 Intrant: no se pueden agregar otros clientes"
     clientes = cargar_clientes()
     # Verificar que no exista un cliente con el mismo nombre
     for c in clientes:
@@ -1957,7 +1957,7 @@ def agregar_cliente(cliente):
 def actualizar_cliente(cliente_id, datos_actualizados):
     """Actualiza un cliente existente"""
     if MODO_SOLO_INTRANT and (cliente_id or '').strip().lower() != CLIENTE_ID_UNICO:
-        return False, "v6.3 Intrant: solo se puede editar Intrant"
+        return False, "v6.8 Intrant: solo se puede editar Intrant"
     clientes = cargar_clientes()
     for i, cliente in enumerate(clientes):
         if cliente.get('id') == cliente_id:
@@ -1974,9 +1974,9 @@ def actualizar_cliente(cliente_id, datos_actualizados):
 def eliminar_cliente(cliente_id):
     """Elimina un cliente de la lista"""
     if (cliente_id or '').strip().lower() == CLIENTE_ID_UNICO:
-        return False, "No se puede eliminar Intrant (cliente único v6.3)"
+        return False, "No se puede eliminar Intrant (cliente único v6.8)"
     if MODO_SOLO_INTRANT:
-        return False, "v6.3 Intrant: no hay otros clientes que eliminar"
+        return False, "v6.8 Intrant: no hay otros clientes que eliminar"
     clientes = cargar_clientes()
     clientes_filtrados = [c for c in clientes if c.get('id') != cliente_id]
     if len(clientes_filtrados) == len(clientes):
@@ -1986,7 +1986,7 @@ def eliminar_cliente(cliente_id):
     return False, "Error eliminando cliente"
 
 def obtener_clientes_activos():
-    """Retorna clientes activos. v6.3: solo Intrant (nunca recrea EDESUR)."""
+    """Retorna clientes activos. v6.8: solo Intrant (nunca recrea EDESUR)."""
     if MODO_SOLO_INTRANT:
         asegurar_modo_solo_intrant()
         clientes = cargar_clientes()
@@ -4600,7 +4600,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
             video_url=video_url,
             video_url_bunny=video_url_bunny,
             video_url_r2=video_url_r2,
-            info_medio=info_medio_hora
+            info_medio=info_medio_hora,
+            tipo_archivo=tipo_archivo,
         )
         if ok_md:
             st.success(f"📄 AnalisisHoy MD actualizado: {os.path.basename(ruta_o_error)}")
@@ -6349,7 +6350,7 @@ TRANSCRIPCIÓN COMPLETA:
 {transcripcion_completa}
 
 ===============================================
-GENERADO POR: Video Analyzer IA v6.3
+GENERADO POR: Video Analyzer IA v6.8
 ===============================================
 """
             
@@ -7091,7 +7092,7 @@ def generar_md_sesion_coincidencias(
         # ============================
         md.append(f"# 🎯 Reporte de Sesión - Coincidencias Detectadas")
         md.append(f"")
-        md.append(f"> **Video Analyzer IA v6.3** | Sesión: {fecha_legible}")
+        md.append(f"> **Video Analyzer IA v6.8** | Sesión: {fecha_legible}")
         md.append(f"")
         md.append(f"---")
         md.append(f"")
@@ -7157,18 +7158,24 @@ def generar_md_sesion_coincidencias(
             for vid_idx, video_data in enumerate(videos_procesados_data, 1):
                 nombre = video_data.get('nombre_archivo', '?')
                 tipo = video_data.get('tipo_archivo', 'video')
+                tipo_norm = str(tipo or "video").strip().lower()
+                es_audio_vid = tipo_norm == "audio" or (
+                    tipo_norm not in ("video", "audio") and es_archivo_audio(nombre)
+                )
+                tipo_label = "Audio" if es_audio_vid else "Video"
+                tipo_icono = "🎧" if es_audio_vid else "🎞️"
                 resumen = video_data.get('resumen_archivo', '')
                 coincidencias = video_data.get('coincidencias_items', [])
                 clips = video_data.get('clips_info', [])
                 transcripcion = video_data.get('transcripcion_completa', '')
                 terminos_vid = video_data.get('terminos_encontrados', [])
                 
-                md.append(f"### 🎞️ Video {vid_idx}: `{nombre}`")
+                md.append(f"### {tipo_icono} {tipo_label} {vid_idx}: `{nombre}`")
                 md.append(f"")
                 md.append(f"| Campo | Valor |")
                 md.append(f"|-------|-------|")
                 md.append(f"| **Archivo** | `{nombre}` |")
-                md.append(f"| **Tipo** | {tipo} |")
+                md.append(f"| **Tipo** | **{tipo_label}** |")
                 md.append(f"| **Coincidencias** | {len(coincidencias)} |")
                 md.append(f"| **Clips generados** | {len(clips)} |")
                 md.append(f"| **Términos encontrados** | {', '.join(terminos_vid)} |")
@@ -7276,7 +7283,7 @@ def generar_md_sesion_coincidencias(
         # ============================
         # PIE
         # ============================
-        md.append(f"_Reporte generado automáticamente por Video Analyzer IA v6.3 - {fecha_legible}_")
+        md.append(f"_Reporte generado automáticamente por Video Analyzer IA v6.8 - {fecha_legible}_")
         
         # === ESCRIBIR ARCHIVO ===
         contenido_final = "\n".join(md)
@@ -7295,13 +7302,19 @@ def generar_md_sesion_coincidencias(
 
 # === FUNCIONES DE CORREO BREVO ===
 
-def generar_archivo_coincidencias_md(termino_encontrado, resumen_completo, nombre_video, info_medio="", terminos_detectados=[], video_url=None, video_url_bunny=None, video_path=None):
+def generar_archivo_coincidencias_md(termino_encontrado, resumen_completo, nombre_video, info_medio="", terminos_detectados=[], video_url=None, video_url_bunny=None, video_path=None, tipo_archivo="Video"):
     """
     Genera un archivo Markdown con todas las coincidencias encontradas
     """
     func_name = "generar_archivo_coincidencias_md"
     
     try:
+        es_audio = str(tipo_archivo or "").strip().lower() == "audio"
+        if not str(tipo_archivo or "").strip() and nombre_video and es_archivo_audio(nombre_video):
+            es_audio = True
+        tipo_label = "Audio" if es_audio else "Video"
+        tipo_icono = "🎧" if es_audio else "🎬"
+
         # Dividir el resumen en transcripción y resumen ejecutivo
         transcripcion = ""
         resumen_ejecutivo = resumen_completo
@@ -7317,7 +7330,7 @@ def generar_archivo_coincidencias_md(termino_encontrado, resumen_completo, nombr
         
         # Crear contenido del archivo MD
         contenido_md = f"""
-# 🎯 Sistema de Alerta de Medios de Edesur - Coincidencias
+# 🎯 Sistema de Alerta de Medios — Coincidencias
 
 ## 📅 {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}
 
@@ -7325,10 +7338,12 @@ def generar_archivo_coincidencias_md(termino_encontrado, resumen_completo, nombr
 
 ## 🔍 Coincidencia Detectada: {termino_encontrado}
 
+### {tipo_icono} Tipo de medio: **{tipo_label}**
+
 ### 📺 Información del Medio
 **{info_medio}**
 
-### 🎬 Video de la Coincidencia
+### {tipo_icono} {tipo_label} de la Coincidencia
 """
         
         # Agregar información del video - OBLIGATORIO incluir URL de Cloudinary
@@ -7431,11 +7446,11 @@ def generar_archivo_coincidencias_md(termino_encontrado, resumen_completo, nombr
         log_exception(func_name, e)
         return False, f"Error generando archivo MD: {str(e)}"
 
-def generar_analisishoy_md(nombre_archivo, termino_encontrado, contexto_termino="", resumen_ejecutivo="", transcripcion_completa="", video_url=None, video_url_bunny=None, video_url_r2=None, info_medio=""):
+def generar_analisishoy_md(nombre_archivo, termino_encontrado, contexto_termino="", resumen_ejecutivo="", transcripcion_completa="", video_url=None, video_url_bunny=None, video_url_r2=None, info_medio="", tipo_archivo="Video"):
     """
-    Genera (o actualiza) el archivo Analisishoy_YYYYMMDD.md con los detalles
-    completos de cada coincidencia detectada en la sesión de análisis de hoy.
-    El archivo se guarda en el mismo directorio de trabajo del script.
+    Añade una coincidencia a Analisishoy_YYYYMMDD.md e informe_general.
+    Esencial: tipo, fuente/medio, término, enlace R2, resumen y transcripción.
+    Sin cierres de ciclo ni estadísticas de sesión.
     """
     func_name = "generar_analisishoy_md"
     try:
@@ -7444,51 +7459,60 @@ def generar_analisishoy_md(nombre_archivo, termino_encontrado, contexto_termino=
         nombre_md = f"Analisishoy_{fecha_hoy}.md"
         ruta_md = os.path.join(CARPETA_PROCESADOS, nombre_md)
 
-        # --- Sección de esta coincidencia ---
-        contexto_display = contexto_termino[:800] if contexto_termino else "No disponible"
-        transcripcion_display = transcripcion_completa.strip() if (transcripcion_completa or "").strip() else "No disponible"
+        resumen_txt = (resumen_ejecutivo or "").strip()
+        if not resumen_txt:
+            resumen_txt = (contexto_termino or "").strip()[:800] or "_Sin resumen_"
+
+        transcripcion_display = (transcripcion_completa or "").strip()
+        if not transcripcion_display:
+            transcripcion_display = (contexto_termino or "").strip() or "_Sin transcripción_"
+
+        es_audio = str(tipo_archivo or "").strip().lower() == "audio"
+        tipo_label = "Audio" if es_audio else "Video"
+        tipo_icono = "🎧" if es_audio else "🎞️"
+        if not str(tipo_archivo or "").strip() and nombre_archivo:
+            if es_archivo_audio(nombre_archivo):
+                tipo_label, tipo_icono = "Audio", "🎧"
+            elif es_archivo_video(nombre_archivo):
+                tipo_label, tipo_icono = "Video", "🎞️"
+
+        r2 = (video_url_r2 or "").strip()
+        enlace_r2 = f"[{r2}]({r2})" if r2 else "No disponible"
+        fuente = (info_medio or "").strip() or os.path.basename(str(nombre_archivo or "")) or "—"
 
         seccion = f"""
 ---
 
-# 📊 ANÁLISIS COMPLETO: {nombre_archivo}
+# {tipo_icono} Coincidencia ({tipo_label}): {termino_encontrado}
 
-## 📋 Información General
+## Información
+- **Tipo de medio:** **{tipo_label}**
+- **Fuente / medio:** {fuente}
 - **Archivo:** `{nombre_archivo}`
 - **Fecha de análisis:** {hora_analisis}
-- **Medio:** {info_medio}
 - **Término detectado:** **{termino_encontrado}**
-- **Video Cloudinary:** {f'[{video_url}]({video_url})' if video_url else 'No disponible'}
-- **Video Bunny CDN:** {f'[{video_url_bunny}]({video_url_bunny})' if video_url_bunny else 'No disponible'}
-- **Video Cloudflare R2:** {f'[{video_url_r2}]({video_url_r2})' if video_url_r2 else 'No disponible'}
+- **Enlace Cloudflare R2:** {enlace_r2}
 
-{resumen_ejecutivo}
+## Resumen
+{resumen_txt}
 
-## 📝 Transcripción Completa
-
+## Transcripción
 {transcripcion_display}
 
 """
 
-        # Si ya existe el archivo de hoy, acumulamos; si no, lo creamos con encabezado
         if os.path.exists(ruta_md):
             with open(ruta_md, 'a', encoding='utf-8') as f:
                 f.write(seccion)
         else:
-            encabezado = f"""# 📊 Análisis de hoy — {datetime.now().strftime('%d/%m/%Y')}
-
-> Generado automáticamente por el sistema de monitoreo de medios.
-> Archivo: `{nombre_md}`
-
-"""
             with open(ruta_md, 'w', encoding='utf-8') as f:
-                f.write(encabezado + seccion)
+                f.write(_encabezado_analisishoy(nombre_md) + seccion)
 
         append_informe_general(
-            f"Coincidencia - {termino_encontrado} - {nombre_archivo}",
+            f"Coincidencia ({tipo_label}) - {termino_encontrado} - {nombre_archivo}",
             seccion,
         )
-        log_info(f"✅ Analisishoy MD actualizado: {ruta_md}", func_name)
+        log_info(f"✅ Analisishoy MD actualizado ({tipo_label}): {ruta_md}", func_name)
         _espejar_analisishoy_a_informes(ruta_md)
         return True, ruta_md
 
@@ -7530,7 +7554,7 @@ def append_analisishoy_menciones_tangenciales(menciones_tangenciales_data):
             "",
             "---",
             "",
-            f"*Menciones tangenciales (cierre de ciclo): {hora_lote}*",
+            f"## Tangenciales ({len(menciones_tangenciales_data)}) — {hora_lote}",
             "",
             md_narr,
             "",
@@ -7544,17 +7568,11 @@ def append_analisishoy_menciones_tangenciales(menciones_tangenciales_data):
             with open(ruta_md, 'a', encoding='utf-8') as f:
                 f.write(bloque)
         else:
-            encabezado = f"""# 📊 Análisis de hoy — {datetime.now().strftime('%d/%m/%Y')}
-
-> Generado automáticamente por el sistema de monitoreo de medios.
-> Archivo: `{nombre_md}`
-
-"""
             with open(ruta_md, 'w', encoding='utf-8') as f:
-                f.write(encabezado + bloque)
+                f.write(_encabezado_analisishoy(nombre_md) + bloque)
 
         append_informe_general(
-            f"Tangenciales - cierre de ciclo ({len(menciones_tangenciales_data)})",
+            f"Tangenciales ({len(menciones_tangenciales_data)})",
             bloque,
         )
         log_info(f"✅ Analisishoy MD: menciones tangenciales añadidas ({len(menciones_tangenciales_data)}): {ruta_md}", func_name)
@@ -7602,70 +7620,31 @@ def asegurar_analisishoy_obligatorio(
     estadisticas_escaneo=None,
 ):
     """
-    OBLIGATORIO al cerrar cada ciclo: crea o actualiza Analisishoy_YYYYMMDD.md
-    aunque no haya coincidencias ni tangenciales (antes solo se escribía si había hallazgos).
-    También espeja el archivo a INFORMES_GENERAL_DIR.
+    Asegura que exista Analisishoy_YYYYMMDD.md (solo encabezado si falta).
+    No escribe cierres de ciclo, listas de videos ni estadísticas — el MD
+    solo acumula coincidencias y tangenciales.
     """
     func_name = "asegurar_analisishoy_obligatorio"
     try:
         nombre_md, ruta_md, _ruta_inf = _rutas_analisishoy_hoy()
         os.makedirs(CARPETA_PROCESADOS, exist_ok=True)
-        hora_cierre = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        videos_revisados = list(videos_revisados or [])
-        n_vid = len(videos_revisados)
-        n_coinc = int(n_coincidencias or 0)
-        n_tang = int(n_tangenciales or 0)
+        # Parámetros conservados por compatibilidad con el caller; no se usan en el MD.
+        _ = (videos_revisados, n_coincidencias, n_tangenciales, estadisticas_escaneo)
 
-        if n_coinc > 0 or n_tang > 0:
-            resultado = f"{n_coinc} coincidencia(s), {n_tang} tangencial(es)"
-        else:
-            resultado = "sin hallazgos Intrant en este lote (videos revisados OK)"
-
-        lineas = [
-            "",
-            "---",
-            "",
-            f"## 📋 Cierre de ciclo — {hora_cierre}",
-            "",
-            f"- **Videos revisados en este ciclo:** {n_vid}",
-            f"- **Coincidencias fuertes:** {n_coinc}",
-            f"- **Menciones tangenciales:** {n_tang}",
-            f"- **Resultado:** {resultado}",
-        ]
-        if estadisticas_escaneo:
-            lineas.append(
-                f"- **Escaneo:** nuevos={estadisticas_escaneo.get('archivos_nuevos', 'N/A')}, "
-                f"total={estadisticas_escaneo.get('total_archivos', 'N/A')}"
-            )
-        lineas.append("")
-        if videos_revisados:
-            lineas.append("**Videos del lote:**")
-            lineas.append("")
-            for nom in videos_revisados[:80]:
-                lineas.append(f"- `{nom}`")
-            if n_vid > 80:
-                lineas.append(f"- … y {n_vid - 80} más")
-            lineas.append("")
-        else:
-            lineas.append("_No se registró lista de videos en este ciclo._")
-            lineas.append("")
-
-        bloque = "\n".join(lineas)
         existe = os.path.exists(ruta_md) and os.path.getsize(ruta_md) > 0
-        if existe:
-            with open(ruta_md, 'a', encoding='utf-8') as f:
-                f.write(bloque)
-        else:
+        if not existe:
             with open(ruta_md, 'w', encoding='utf-8') as f:
-                f.write(_encabezado_analisishoy(nombre_md) + bloque)
+                f.write(_encabezado_analisishoy(nombre_md))
+            log_info(f"Analisishoy creado (solo encabezado): {ruta_md}", func_name)
+        else:
+            log_info(f"Analisishoy ya existe (sin cierre de ciclo): {ruta_md}", func_name)
 
         ok_esp, dest_o_err = _espejar_analisishoy_a_informes(ruta_md)
         if ok_esp:
             log_info(f"✅ Analisishoy obligatorio OK: {ruta_md} (espejo: {dest_o_err})", func_name)
         else:
-            log_warning(f"Analisishoy escrito en {ruta_md} pero no se pudo espejar a informes: {dest_o_err}", func_name)
+            log_warning(f"Analisishoy en {ruta_md} pero no se pudo espejar a informes: {dest_o_err}", func_name)
 
-        # Verificación dura: el archivo debe existir y tener contenido
         if not os.path.isfile(ruta_md) or os.path.getsize(ruta_md) <= 0:
             return False, f"Archivo no quedó en disco o está vacío: {ruta_md}"
         return True, ruta_md
@@ -8339,7 +8318,7 @@ def generar_html_resumen_diario(coincidencias, cliente_nombre, corte_label, fech
         <!-- Footer -->
         <div style="background: #343a40; color: white; padding: 20px; border-radius: 0 0 16px 16px; text-align: center;">
             <p style="margin: 4px 0; opacity: 0.8; font-size: 13px;">
-                🤖 Resumen generado automáticamente por Video Analyzer IA v6.3
+                🤖 Resumen generado automáticamente por Video Analyzer IA v6.8
             </p>
             <p style="margin: 4px 0; opacity: 0.6; font-size: 12px;">
                 {datetime.now().strftime('%d/%m/%Y %H:%M:%S')} &middot; {cliente_nombre}
@@ -9101,7 +9080,7 @@ def enviar_clips_a_telegram(clips_generados, resumen, terminos_detectados, video
 📋 *RESUMEN EJECUTIVO:*
 {resumen}
 
-🌐 *Servidor:* Analizador de Videos IA v6.3
+🌐 *Servidor:* Analizador de Videos IA v6.8
 
 ⬇️ *Videos a continuación...*"""
         
@@ -9218,7 +9197,7 @@ def test_telegram_connection():
 
 ✅ Bot conectado correctamente
 ⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-🤖 Analizador de Videos IA v6.3
+🤖 Analizador de Videos IA v6.8
 
 Este es un mensaje de prueba."""
     
@@ -9351,7 +9330,7 @@ def init_session_state():
     except Exception:
         pass
 
-# v6.3: purgar EDESUR/MINERD/Presidencia antes de la UI
+# v6.8: purgar EDESUR/MINERD/Presidencia antes de la UI
 try:
     asegurar_modo_solo_intrant()
 except Exception as _e_solo:
@@ -9613,9 +9592,9 @@ with col5:
     else:
         st.warning("📧 **Brevo** ⚠️\nNo configurado")
     
-st.title("🎬 Análisis Automático de Videos y Audios — v6.3 Intrant ✅")
+st.title("🎬 Análisis Automático de Videos y Audios — v6.8 Intrant ✅")
 st.info(
-    f"🧠 **v6.3 Intrant** | Solo cliente **Intrant** (sin EDESUR/MINERD/Presidencia). "
+    f"🧠 **v6.8 Intrant** | Solo cliente **Intrant** (sin EDESUR/MINERD/Presidencia). "
     f"Cadena: Kimi → GLM → Gemini/GPT-4o → DeepSeek. Preferido: **{obtener_etiqueta_motor_sesion()}**. "
     "Lun–vie: horarios de escaneo (sidebar). **06:00–09:00**, **21:00–24:00** y sáb/dom y CDN/TRA: todos."
 )
@@ -14986,7 +14965,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         f.write(f"Fecha creación: {datetime.now().isoformat()}\n")
                         f.write(f"Archivo origen: {rel} ({tipo_archivo})\n")
                         f.write(f"Términos buscados: {', '.join(terminos_nombres)}\n")
-                        f.write(f"Generado por: Video Analyzer IA v6.3\n")
+                        f.write(f"Generado por: Video Analyzer IA v6.8\n")
             
                 # ========== GUARDAR TRANSCRIPCIÓN COMPLETA DEL VIDEO ==========
                 transcripcion_completa_path = os.path.join(archivo_main_dir, "TRANSCRIPCION_COMPLETA.txt")
@@ -15017,7 +14996,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                             f.write(f"- Total de palabras: {len(transcripcion_mistral.split())}\n")
                             f.write(f"- Total de caracteres: {len(transcripcion_mistral)}\n")
                             f.write(f"\n{'='*80}\n")
-                            f.write(f"✅ Generado automáticamente por Video Analyzer IA v6.3\n")
+                            f.write(f"✅ Generado automáticamente por Video Analyzer IA v6.8\n")
                     
                         log_info(f"✅ Transcripción completa guardada: {transcripcion_completa_path}", func_name)
                         if not mostrar_solo_relevantes:
@@ -16332,24 +16311,11 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
         st.warning(f"⚠️ Error Google Sheets (tangenciales): {e_gs_t}")
         log_warning(f"Error envío tangenciales a Sheets: {e_gs_t}", func_name)
 
-    # === GENERAR MD DE SESIÓN CON TODAS LAS COINCIDENCIAS ===
-    try:
-        md_sesion_ok, md_sesion_resultado = generar_md_sesion_coincidencias(
-            videos_procesados_data=videos_procesados_data,
-            clips_generados_en_sesion=clips_generados_en_sesion,
-            estadisticas_escaneo=estadisticas if 'estadisticas' in locals() else None,
-            terminos_buscados=terminos,
-            menciones_tangenciales_data=menciones_tangenciales_data,
-        )
-        if md_sesion_ok:
-            st.success(f"📄 **Reporte de sesión guardado:** `{os.path.basename(md_sesion_resultado)}`")
-            st.caption(f"Informe general actualizado: `{INFORME_GENERAL_PATH}`")
-            log_info(f"✅ MD de sesión generado: {md_sesion_resultado}", func_name)
-        else:
-            st.warning(f"⚠️ Error generando reporte de sesión: {md_sesion_resultado}")
-    except Exception as e:
-        st.warning(f"⚠️ Error generando reporte de sesión: {str(e)}")
-        log_warning(f"Error generando MD de sesión: {e}", func_name)
+    # === MD de sesión: desactivado (Analisishoy / informe_general solo coincidencias + tangenciales) ===
+    log_info(
+        "Omitido SESION_COINCIDENCIAS / volcado a informe_general (MD solo hallazgos).",
+        func_name,
+    )
     
     # === ANALISISHOY MD: menciones tangenciales (mismo formato y orden que la UI) ===
     try:
@@ -17044,7 +17010,7 @@ with tab4:
         st.markdown("### 🏢 Entidades y Rutas de Envío")
     with col_header2:
         if MODO_SOLO_INTRANT:
-            st.caption("v6.3: solo Intrant")
+            st.caption("v6.8: solo Intrant")
         elif st.button("➕ Nueva Entidad", type="primary", key="btn_abrir_nueva"):
             st.session_state['mostrar_form_nueva'] = not st.session_state.get('mostrar_form_nueva', False)
     

@@ -101,3 +101,17 @@ edesur_tv/VIDEOS/
 # Backups locales con secretos
 backups/
 
+# === v7: biométrica, modelos y datos sensibles NO subir ===
+funcionarios.json
+funcionarios_img/
+funcionarios.json.tmp
+modelos_fac/
+*.onnx
+.streamlit/secrets.toml
+jose_result.json
+jose_progress.jsonl
+*.jsonl
+informe_general.md
+*.bak_pre_v5.5*
+*.bak_before_repair*
+

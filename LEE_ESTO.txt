@@ -1,0 +1,20 @@
+﻿# App de Monitoreo (Video Analyzer v7)
+
+Carpeta limpia y autosuficiente. No depende de Desktop\grabaciones.
+
+## Arranque
+- Desde el escritorio: EJECUTAR_APP_MONITOREO.bat
+- O aqui: EJECUTAR_VIDEO_ANALYZER4.bat
+
+## Incluye
+- appMonitoreo.py + modulos (reconocimiento_fac.py, analisishoy_api.py)
+- .env, clientes_config.json, terminos, backups
+- venv_new, ffmpeg, models
+
+Nota: lo marcado como sensible o binario NO esta en Git (.env,
+clientes_config.json, funcionarios.json, funcionarios_img/, modelos_fac/,
+*.onnx, *.mp4, logs/, backups/). Hay que crearlo localmente.
+
+## Media / informes (fuera de esta carpeta)
+- Videos: D:\videos procesados
+- Informes: Desktop\informes\

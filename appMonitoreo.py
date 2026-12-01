@@ -48,7 +48,7 @@ import socket
 import io
 import html as html_module
 import smtplib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from pathlib import Path
 from urllib.parse import urlparse, quote
 from email.mime.text import MIMEText
@@ -62,7 +62,9 @@ import pandas as pd
 import streamlit as st
 import openai
 from mistralai import Mistral
-from faster_whisper import WhisperModel
+from faster_whisper import WhisperModel, BatchedInferencePipeline
+import analisishoy_api
+import reconocimiento_fac
 import cloudinary
 import cloudinary.uploader
 from cloudinary.utils import cloudinary_url
@@ -465,14 +467,17 @@ except Exception as _e_ollama_init:
     ollama_client = None
 
 MOTORES_IA_SESION = {
-    "ollama_kimi": {"label": "Ollama Cloud — Kimi K2.7 (predeterminado)", "model": OLLAMA_MODEL_KIMI},
+    "deepseek": {"label": "DeepSeek (principal)", "tipo": "deepseek"},
+    "ollama_kimi": {"label": "Ollama Cloud — Kimi K2.7", "model": OLLAMA_MODEL_KIMI},
     "ollama_glm": {"label": "Ollama Cloud — GLM 5.2", "model": OLLAMA_MODEL_GLM},
-    "deepseek": {"label": "DeepSeek", "tipo": "deepseek"},
     "gemini": {"label": "Google Gemini", "tipo": "gemini"},
     "gpt4": {"label": "GPT-4o", "tipo": "gpt4"},
 }
-CADENA_ANALISIS_CLIPS = ("ollama_kimi", "deepseek", "gemini", "gpt4")
-CADENA_ANALISIS_TANGENCIALES = ("ollama_kimi", "ollama_glm", "deepseek")
+MOTOR_IA_DEFAULT = "deepseek"
+CADENA_ANALISIS_CLIPS = ("deepseek", "ollama_kimi", "ollama_glm", "gemini", "gpt4")
+CADENA_ANALISIS_TANGENCIALES = ("deepseek", "ollama_kimi", "ollama_glm")
+CADENA_RESUMEN = ("deepseek", "ollama_kimi", "gemini", "gpt4")
+CADENA_TEXTO_UI = "DeepSeek → Kimi → GLM → Gemini → GPT-4o"
 # Duración del clip por idea (obligatoria): corto pero usable
 CLIP_SEG_MIN_S = 30.0
 CLIP_SEG_MAX_S = 90.0
@@ -593,6 +598,7 @@ except Exception as _e_blindaje:
 
 TAMANO_MINIMO_BYTES = 8 * 1024 * 1024  # 8 MB: umbral preferido antes de procesar
 TAMANO_CORRUPTO_BYTES = 100 * 1024  # <100 KB estable → incompleto/basura (no dejar en carpeta)
+MAX_FALLOS_TRANSCRIPCION = 3  # tras N ciclos fallando la transcripción → archivos_fallidos/
 GRACIA_ESCRITURA_VIDEO_SEG = 90  # segundos sin modificar = ya no está grabando
 # Duración mínima del video para analizarlo (transcripción + términos). 0 = sin filtro por duración.
 # Antes el código usaba 300 s fijo; si ffprobe fallaba se devolvía 1.0 s y el archivo se saltaba por error.
@@ -2714,19 +2720,15 @@ def enriquecer_motivos_tangenciales_deepseek(items_list, func_name="enriquecer_m
 
     Conserva ese motivo técnico en `motivo_sistema` cuando tiene éxito. Los ítems que ya
     tienen `motivo_sistema` no se reenvían (p. ej. ya enriquecidos antes del correo inmediato).
+
+    Retorna None si no había nada pendiente; si no, el número de ítems enriquecidos.
+    Lanza RuntimeError si DeepSeek no está disponible (para que la cadena pase al siguiente motor).
     """
     if not items_list:
-        return
+        return None
     for it in items_list:
         if isinstance(it, dict) and not (it.get("texto_evidencia") or "").strip():
             it["texto_evidencia"] = (it.get("transcripcion_extracto") or "").strip()[:12000]
-
-    if not deepseek_tangenciales_activo():
-        if items_list and not deepseek_client:
-            log_info("DeepSeek tangenciales omitido: sin DEEPSEEK_API_KEY o cliente no inicializado", func_name)
-        elif items_list:
-            log_info("DeepSeek tangenciales desactivado (VIDEO_/DEEPSEEK_/RADIO_*_TANGENCIALES)", func_name)
-        return
 
     pend_orig_idx = []
     for i, it in enumerate(items_list):
@@ -2737,7 +2739,12 @@ def enriquecer_motivos_tangenciales_deepseek(items_list, func_name="enriquecer_m
             f"DeepSeek tangenciales: omitido (todos ya con motivo_sistema — {len(items_list)} ítems)",
             func_name,
         )
-        return
+        return None
+
+    if not deepseek_tangenciales_activo():
+        if not deepseek_client:
+            raise RuntimeError("DeepSeek tangenciales: sin DEEPSEEK_API_KEY o cliente no inicializado")
+        raise RuntimeError("DeepSeek tangenciales desactivado (VIDEO_/DEEPSEEK_/RADIO_*_TANGENCIALES)")
 
     MAX_CH = 7000
     system_batch = (
@@ -2801,6 +2808,9 @@ def enriquecer_motivos_tangenciales_deepseek(items_list, func_name="enriquecer_m
             if _aplicar_explicacion_tangencial(it, by_idx.get(loc_idx, "")):
                 n_ok += 1
         log_info(f"DeepSeek tangenciales: enriquecidos {n_ok}/{len(pend_orig_idx)} pendientes de {len(items_list)} (lote)", func_name)
+        if n_ok > 0:
+            return n_ok
+        raise ValueError("lote sin explicaciones útiles")
     except Exception as e_batch:
         log_warning(f"DeepSeek tangenciales lote falló ({e_batch}); ítem por ítem", func_name)
         n_ok = 0
@@ -2825,31 +2835,30 @@ def enriquecer_motivos_tangenciales_deepseek(items_list, func_name="enriquecer_m
             except Exception as e_one:
                 log_warning(f"DeepSeek tangencial ítem orig_idx={orig_idx} sin enriquecer: {e_one}", func_name)
         log_info(f"DeepSeek tangenciales: enriquecidos {n_ok}/{len(pend_orig_idx)} pendientes de {len(items_list)} (individual)", func_name)
+        return n_ok
 
 
 def ia_motor_ollama_activo():
     """True si el motor preferido de la sesión es un modelo Ollama (Kimi/GLM)."""
-    motor = str(st.session_state.get("ia_motor_sesion", "ollama_kimi"))
+    motor = str(st.session_state.get("ia_motor_sesion", MOTOR_IA_DEFAULT))
     return motor.startswith("ollama_")
 
 
 def obtener_etiqueta_motor_sesion():
-    motor = st.session_state.get("ia_motor_sesion", "ollama_kimi")
+    motor = st.session_state.get("ia_motor_sesion", MOTOR_IA_DEFAULT)
     return MOTORES_IA_SESION.get(motor, {}).get("label", motor)
 
 
 def obtener_model_tag_motor_sesion():
-    motor = st.session_state.get("ia_motor_sesion", "ollama_kimi")
+    motor = st.session_state.get("ia_motor_sesion", MOTOR_IA_DEFAULT)
     return MOTORES_IA_SESION.get(motor, {}).get("model") or OLLAMA_MODEL_KIMI
 
 
 def _cadena_analisis_desde_preferido(cadena=CADENA_ANALISIS_CLIPS):
-    """Recorta la cadena fija a partir del motor preferido de la sesión."""
-    preferido = str(st.session_state.get("ia_motor_sesion", "ollama_kimi"))
+    """Recorta la cadena fija a partir del motor preferido de la sesión (default DeepSeek)."""
+    preferido = str(st.session_state.get("ia_motor_sesion", MOTOR_IA_DEFAULT))
     if preferido not in cadena:
-        if "deepseek" in cadena:
-            return ["deepseek"]
-        preferido = "ollama_kimi"
+        preferido = cadena[0]
     idx = cadena.index(preferido)
     return list(cadena[idx:])
 
@@ -2895,6 +2904,49 @@ def _deepseek_chat(system_prompt, user_prompt, temperature=0.2, max_tokens=800):
         max_tokens=max_tokens,
     )
     return (resp.choices[0].message.content or "").strip()
+
+
+def _chat_cadena_resumen(system_prompt, user_prompt, temperature=0.3, max_tokens=1000, func_name="_chat_cadena_resumen"):
+    """Texto libre con DeepSeek (principal) → Kimi → Gemini → GPT. Lanza si ninguno responde."""
+    last_err = None
+    for motor in CADENA_RESUMEN:
+        try:
+            if motor == "deepseek":
+                texto = _deepseek_chat(system_prompt, user_prompt, temperature, max_tokens)
+            elif motor == "ollama_kimi":
+                texto = _ollama_chat(OLLAMA_MODEL_KIMI, system_prompt, user_prompt, temperature, max_tokens)
+            elif motor == "gemini":
+                if not gemini_client:
+                    raise RuntimeError("Gemini no configurado")
+                response = gemini_client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=f"{system_prompt}\n\n{user_prompt}",
+                    config={"temperature": temperature, "max_output_tokens": max_tokens},
+                )
+                texto = (response.text or "").strip()
+            elif motor == "gpt4":
+                if not openai_client:
+                    raise RuntimeError("OpenAI no configurado")
+                resp = openai_client.chat.completions.create(
+                    model="gpt-4o",
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                texto = (resp.choices[0].message.content or "").strip()
+            else:
+                continue
+            if not texto:
+                raise RuntimeError("respuesta vacía")
+            log_info(f"Resumen generado con {motor}", func_name)
+            return texto
+        except Exception as e:
+            last_err = e
+            log_warning(f"{motor} falló (resumen): {e} — siguiente en cadena", func_name)
+    raise RuntimeError(f"Ningún motor generó el resumen. Último: {last_err}")
 
 
 def _limpiar_json_respuesta_modelo(texto):
@@ -3142,24 +3194,28 @@ Responde SOLO JSON:
 def determinar_segmento_inteligente_sesion(
     transcripcion_con_timestamps, termino_encontrado, timestamp_coincidencia, duracion_maxima=90
 ):
-    """Cadena fija de clips: Kimi → DeepSeek → Gemini → GPT-4o."""
+    """Cadena de clips: DeepSeek (principal) → Kimi → GLM → Gemini → GPT-4o."""
     func_name = "determinar_segmento_inteligente_sesion"
     dmax = min(float(duracion_maxima or CLIP_SEG_MAX_S), CLIP_SEG_MAX_S)
-    # Cadena fija del plan (no recortar por preferencia de sesión: siempre Kimi primero)
-    cadena = list(CADENA_ANALISIS_CLIPS)
+    cadena = _cadena_analisis_desde_preferido(CADENA_ANALISIS_CLIPS)
     last_err = None
     for motor in cadena:
         etiqueta = MOTORES_IA_SESION.get(motor, {}).get("label", motor)
         try:
+            if motor == "deepseek":
+                return determinar_segmento_inteligente_deepseek(
+                    transcripcion_con_timestamps, termino_encontrado,
+                    timestamp_coincidencia, dmax,
+                )
             if motor == "ollama_kimi":
                 return determinar_segmento_inteligente_ollama(
                     transcripcion_con_timestamps, termino_encontrado,
                     timestamp_coincidencia, dmax, model_tag=OLLAMA_MODEL_KIMI,
                 )
-            if motor == "deepseek":
-                return determinar_segmento_inteligente_deepseek(
+            if motor == "ollama_glm":
+                return determinar_segmento_inteligente_ollama(
                     transcripcion_con_timestamps, termino_encontrado,
-                    timestamp_coincidencia, dmax,
+                    timestamp_coincidencia, dmax, model_tag=OLLAMA_MODEL_GLM,
                 )
             if motor == "gemini":
                 return determinar_segmento_inteligente_gemini(
@@ -3175,7 +3231,7 @@ def determinar_segmento_inteligente_sesion(
             last_err = e
             log_warning(f"{motor} falló (segmento): {e} — siguiente en cadena", func_name)
             try:
-                st.warning(f"⚠️ {etiqueta} no respondió — siguiente (Kimi→DeepSeek→Gemini→GPT).")
+                st.warning(f"⚠️ {etiqueta} no respondió — siguiente ({CADENA_TEXTO_UI}).")
             except Exception:
                 pass
             continue
@@ -3185,13 +3241,17 @@ def determinar_segmento_inteligente_sesion(
 def extraer_idea_general_segmento_sesion(
     transcripcion_segmento, termino_encontrado, duracion_segundos, nombre_video=""
 ):
-    """Cadena: Kimi → GLM → Gemini/GPT-4o → DeepSeek."""
+    """Cadena: DeepSeek (principal) → Kimi → GLM → Gemini (con GPT-4o interno)."""
     func_name = "extraer_idea_general_segmento_sesion"
     cadena = _cadena_analisis_desde_preferido(CADENA_ANALISIS_CLIPS)
     last_err = None
     for motor in cadena:
         etiqueta = MOTORES_IA_SESION.get(motor, {}).get("label", motor)
         try:
+            if motor == "deepseek":
+                return extraer_idea_general_segmento_deepseek(
+                    transcripcion_segmento, termino_encontrado, duracion_segundos, nombre_video,
+                )
             if motor == "ollama_kimi":
                 return extraer_idea_general_segmento_ollama(
                     transcripcion_segmento, termino_encontrado, duracion_segundos,
@@ -3204,10 +3264,6 @@ def extraer_idea_general_segmento_sesion(
                 )
             if motor == "gemini":
                 return extraer_idea_general_segmento_gemini(
-                    transcripcion_segmento, termino_encontrado, duracion_segundos, nombre_video,
-                )
-            if motor == "deepseek":
-                return extraer_idea_general_segmento_deepseek(
                     transcripcion_segmento, termino_encontrado, duracion_segundos, nombre_video,
                 )
         except Exception as e:
@@ -3269,13 +3325,18 @@ def _enriquecer_tangenciales_ollama_modelo(items_list, model_tag, func_name):
 
 
 def enriquecer_motivos_tangenciales_sesion(items_list, func_name="enriquecer_motivos_tangenciales_sesion"):
-    """Cadena tangenciales: Kimi → GLM → DeepSeek."""
+    """Cadena tangenciales: DeepSeek (principal) → Kimi → GLM."""
     if not items_list:
         return
     cadena = _cadena_analisis_desde_preferido(CADENA_ANALISIS_TANGENCIALES)
     for motor in cadena:
         etiqueta = MOTORES_IA_SESION.get(motor, {}).get("label", motor)
         try:
+            if motor == "deepseek":
+                n_ok = enriquecer_motivos_tangenciales_deepseek(items_list, func_name=func_name)
+                if n_ok == 0:
+                    raise RuntimeError("DeepSeek no devolvió explicaciones útiles")
+                return
             if motor == "ollama_kimi":
                 if not ollama_client:
                     raise RuntimeError("Cliente Ollama no inicializado")
@@ -3286,8 +3347,6 @@ def enriquecer_motivos_tangenciales_sesion(items_list, func_name="enriquecer_mot
                     raise RuntimeError("Cliente Ollama no inicializado")
                 _enriquecer_tangenciales_ollama_modelo(items_list, OLLAMA_MODEL_GLM, func_name)
                 return
-            if motor == "deepseek":
-                return enriquecer_motivos_tangenciales_deepseek(items_list, func_name=func_name)
         except Exception as e:
             log_warning(f"{motor} tangenciales falló: {e} — siguiente", func_name)
             try:
@@ -3295,7 +3354,7 @@ def enriquecer_motivos_tangenciales_sesion(items_list, func_name="enriquecer_mot
             except Exception:
                 pass
             continue
-    return enriquecer_motivos_tangenciales_deepseek(items_list, func_name=func_name)
+    log_warning("Ningún motor enriqueció tangenciales; se conservan motivos técnicos", func_name)
 
 
 def crear_plantilla_email_tangenciales_html(cliente, items_list, hora_ciclo, aviso_inmediato=False):
@@ -4267,7 +4326,8 @@ def enviar_coincidencia_a_cliente(cliente, nombre_archivo, termino_encontrado, c
                 # Extraer duración del nombre base si está en formato Xm00s
                 duracion_match = re.search(r'(\d+m\d+s)', nombre_base)
                 duracion_str = duracion_match.group(1) if duracion_match else ""
-                nuevo_nombre = f"{prefijo}{canal}_{ts_now}{('_' + duracion_str) if duracion_str else ''}.mp4"
+                ext_clip = os.path.splitext(nombre_base)[1].lower() or ".mp4"
+                nuevo_nombre = f"{prefijo}{canal}_{ts_now}{('_' + duracion_str) if duracion_str else ''}{ext_clip}"
                 nuevo_clip_path = os.path.join(carpeta, nuevo_nombre)
                 os.rename(clip_path, nuevo_clip_path)
                 clip_path = nuevo_clip_path
@@ -4802,7 +4862,9 @@ def enviar_clips_individuales_webhook(clips_generados, resumen, terminos_detecta
     
     for i, clip in enumerate(clips_generados, 1):
         try:
-            st.info(f"📹 Enviando Clip {i}/{len(clips_generados)}: {clip.get('termino', '')} ({clip.get('tiempo', '')}) - {os.path.getsize(clip.get('path', '')) / (1024*1024):.1f}MB")
+            _clip_p = clip.get('path', '')
+            _clip_mb = os.path.getsize(_clip_p) / (1024*1024) if _clip_p and os.path.exists(_clip_p) else 0.0
+            st.info(f"📹 Enviando Clip {i}/{len(clips_generados)}: {clip.get('termino', '')} ({clip.get('tiempo', '')}) - {_clip_mb:.1f}MB")
             
             # Crear datos para este clip específico
             data = {
@@ -5852,16 +5914,20 @@ def crear_servicio_google_sheets():
 
 
 def extraer_fecha_ddmmyyyy_desde_archivo(nombre_archivo):
-    """Deriva DD/MM/YYYY desde un patrón de fecha en el nombre del archivo (emisión)."""
+    """Deriva DD/MM/YYYY desde un patrón de fecha en el nombre del archivo (emisión).
+
+    Se antepone apóstrofe para que Sheets (USER_ENTERED) la guarde como texto
+    y no como serial tipo 46329 (= 03/11/2026).
+    """
     from datetime import date
     try:
         m = re.search(r'(\d{4})[-_](\d{2})[-_](\d{2})', nombre_archivo or "")
         if m:
             d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            return d.strftime("%d/%m/%Y")
+            return "'" + d.strftime("%d/%m/%Y")
     except Exception:
         pass
-    return datetime.now().strftime("%d/%m/%Y")
+    return "'" + datetime.now().strftime("%d/%m/%Y")
 
 
 def extraer_nombre_medio_corto_desde_archivo(nombre_archivo):
@@ -7446,6 +7512,36 @@ def generar_archivo_coincidencias_md(termino_encontrado, resumen_completo, nombr
         log_exception(func_name, e)
         return False, f"Error generando archivo MD: {str(e)}"
 
+def _append_analisishoy_jsonl(nombre_archivo, termino_encontrado, contexto_termino="",
+                              resumen_ejecutivo="", transcripcion_completa="", video_url=None,
+                              video_url_bunny=None, video_url_r2=None, info_medio="", tipo_archivo="Video",
+                              **extras):
+    """Añade una coincidencia como línea JSON a Analisishoy_<fecha>.jsonl (para consumo por otra app).
+    extras: campos adicionales (p. ej. persona, similitud, deteccion, ventana, ocr)."""
+    try:
+        fecha_hoy = datetime.now().strftime('%Y%m%d')
+        ruta_jsonl = os.path.join(CARPETA_PROCESADOS, f"Analisishoy_{fecha_hoy}.jsonl")
+        entrada = {
+            "fecha_hora": datetime.now().isoformat(timespec="seconds"),
+            "archivo": nombre_archivo,
+            "termino": termino_encontrado,
+            "contexto": contexto_termino,
+            "tipo": tipo_archivo,
+            "medio": info_medio,
+            "resumen": resumen_ejecutivo,
+            "transcripcion": transcripcion_completa,
+            "url_cloudinary": video_url,
+            "url_bunny": video_url_bunny,
+            "url_r2": video_url_r2,
+        }
+        if extras:
+            entrada.update(extras)
+        with open(ruta_jsonl, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entrada, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log_warning(f"No se pudo escribir JSONL de Analisishoy: {e}", "analisishoy_jsonl")
+
+
 def generar_analisishoy_md(nombre_archivo, termino_encontrado, contexto_termino="", resumen_ejecutivo="", transcripcion_completa="", video_url=None, video_url_bunny=None, video_url_r2=None, info_medio="", tipo_archivo="Video"):
     """
     Añade una coincidencia a Analisishoy_YYYYMMDD.md e informe_general.
@@ -7514,6 +7610,13 @@ def generar_analisishoy_md(nombre_archivo, termino_encontrado, contexto_termino=
         )
         log_info(f"✅ Analisishoy MD actualizado ({tipo_label}): {ruta_md}", func_name)
         _espejar_analisishoy_a_informes(ruta_md)
+        _append_analisishoy_jsonl(
+            nombre_archivo=nombre_archivo, termino_encontrado=termino_encontrado,
+            contexto_termino=contexto_termino, resumen_ejecutivo=resumen_ejecutivo,
+            transcripcion_completa=transcripcion_completa, video_url=video_url,
+            video_url_bunny=video_url_bunny, video_url_r2=video_url_r2,
+            info_medio=info_medio, tipo_archivo=tipo_archivo,
+        )
         return True, ruta_md
 
     except Exception as e:
@@ -8788,6 +8891,18 @@ def enviar_mensaje_telegram(mensaje, chat_id=None, bot_token=None, parse_mode='M
     
     return True, "Mensaje enviado a Telegram" + (f" ({len(chunks)} parte(s))" if len(chunks) > 1 else "")
 
+EXTENSIONES_AUDIO_TELEGRAM = (".mp3", ".m4a", ".wav", ".ogg", ".aac", ".opus", ".flac")
+
+
+def _telegram_metodo_media(ruta_o_url):
+    """('sendAudio', 'audio') si el clip es de audio (radio); ('sendVideo', 'video') en cualquier otro caso."""
+    s = str(ruta_o_url or "")
+    ruta = urlparse(s).path if "://" in s else s
+    if os.path.splitext(ruta)[1].lower() in EXTENSIONES_AUDIO_TELEGRAM:
+        return "sendAudio", "audio"
+    return "sendVideo", "video"
+
+
 def enviar_video_telegram(video_path, caption="", chat_id=None, bot_token=None, usar_cloudinary=True):
     """Envía un video a Telegram (directamente o vía Cloudinary) y devuelve la URL del video"""
     config = cargar_telegram_config()
@@ -8799,7 +8914,8 @@ def enviar_video_telegram(video_path, caption="", chat_id=None, bot_token=None, 
         return False, "Token o Chat ID no configurados"
     
     try:
-        url = f"https://api.telegram.org/bot{bot_token}/sendVideo"
+        metodo_tg, campo_tg = _telegram_metodo_media(video_path)
+        url = f"https://api.telegram.org/bot{bot_token}/{metodo_tg}"
         
         # Verificar tamaño del archivo
         file_size_mb = os.path.getsize(video_path) / (1024*1024)
@@ -8821,7 +8937,7 @@ def enviar_video_telegram(video_path, caption="", chat_id=None, bot_token=None, 
             if video_url_send:
                 data = {
                     'chat_id': chat_id,
-                    'video': video_url_send,
+                    campo_tg: video_url_send,
                     'caption': caption.replace("🌐 *Vía:* Cloudinary - 5.6MB", f"🌐 *Vía:* Cloudinary - {file_size_mb:.1f}MB"),
                     'parse_mode': 'Markdown'
                 }
@@ -8833,7 +8949,7 @@ def enviar_video_telegram(video_path, caption="", chat_id=None, bot_token=None, 
                 )
                 cap = caption[:TELEGRAM_CAPTION_MAX] if len(caption) > TELEGRAM_CAPTION_MAX else caption
                 with open(video_path, 'rb') as video_file:
-                    files = {'video': video_file}
+                    files = {campo_tg: video_file}
                     data = {
                         'chat_id': chat_id,
                         'caption': cap.replace("🌐 *Vía:* Cloudinary - 5.6MB", f"📹 Envío directo (fallback Cloudinary) - {file_size_mb:.1f}MB")
@@ -8845,7 +8961,7 @@ def enviar_video_telegram(video_path, caption="", chat_id=None, bot_token=None, 
         
         elif file_size_mb <= config.get('max_file_size_mb', 8):  # Límite configurable
             with open(video_path, 'rb') as video_file:
-                files = {'video': video_file}
+                files = {campo_tg: video_file}
                 data = {
                     'chat_id': chat_id,
                     'caption': caption.replace("🌐 *Vía:* Cloudinary - 5.6MB", f"📹 *Envío directo* - {file_size_mb:.1f}MB")
@@ -8894,22 +9010,22 @@ def enviar_video_telegram_directo(video_path, caption, chat_id=None, bot_token=N
         if file_size_mb > max_mb:
             return False, f"Video demasiado grande ({file_size_mb:.1f}MB > {max_mb}MB). Comprimir antes de enviar.", None
         
-        url = f"https://api.telegram.org/bot{bot_token}/sendVideo"
+        metodo_tg, campo_tg = _telegram_metodo_media(video_path)
+        url = f"https://api.telegram.org/bot{bot_token}/{metodo_tg}"
         
         # Preparar datos del video
         with open(video_path, 'rb') as video_file:
+            mime_tg = "audio/mpeg" if campo_tg == "audio" else "video/mp4"
             files = {
-                'video': (os.path.basename(video_path), video_file, 'video/mp4')
+                campo_tg: (os.path.basename(video_path), video_file, mime_tg)
             }
             
             data = {
                 'chat_id': chat_id,
                 'caption': caption,
-                'supports_streaming': True,  # Para videos MP4
-                'duration': None,  # Telegram lo detectará automáticamente
-                'width': None,    # Telegram lo detectará automáticamente
-                'height': None    # Telegram lo detectará automáticamente
             }
+            if campo_tg == "video":
+                data['supports_streaming'] = True
             if parse_mode:
                 data['parse_mode'] = parse_mode
             
@@ -8953,15 +9069,17 @@ def enviar_video_telegram_url(video_url, caption, chat_id=None, bot_token=None, 
         return False, "Token o Chat ID no configurados", None
     
     try:
-        url = f"https://api.telegram.org/bot{bot_token}/sendVideo"
+        metodo_tg, campo_tg = _telegram_metodo_media(video_url)
+        url = f"https://api.telegram.org/bot{bot_token}/{metodo_tg}"
         
         data = {
             'chat_id': chat_id,
-            'video': video_url,
+            campo_tg: video_url,
             'caption': caption,
             'parse_mode': parse_mode,
-            'supports_streaming': True
         }
+        if campo_tg == "video":
+            data['supports_streaming'] = True
         
         response = requests.post(url, data=data, timeout=30)
         
@@ -9301,9 +9419,9 @@ def init_session_state():
         'mistral_total_tokens': 0,               # Tokens totales consumidos
         'mistral_total_transcripciones': 0,      # Número de transcripciones realizadas
         'intro_clip_enabled': INTRO_CLIP_ENABLED,
-        'ia_motor_sesion': 'ollama_kimi',
-        'ollama_activo_confirmado': True,
-        'sidebar_ollama_preferencia': 'ollama_kimi',
+        'ia_motor_sesion': MOTOR_IA_DEFAULT,
+        'ollama_activo_confirmado': False,
+        'sidebar_ollama_preferencia': MOTOR_IA_DEFAULT,
     }
     
     for key, value in defaults.items():
@@ -9475,17 +9593,13 @@ def generar_resumen_md(items):
     prompt += "4. Conclusiones y recomendaciones\n"
 
     try:
-        resp = openai_client.chat.completions.create(
-            model="gpt-3.5-turbo",
-            messages=[
-                {"role": "system", "content": "Eres un analista especializado en generar reportes ejecutivos de análisis multimedia."},
-                {"role": "user", "content": prompt}
-            ],
+        md = _chat_cadena_resumen(
+            "Eres un analista especializado en generar reportes ejecutivos de análisis multimedia.",
+            prompt,
             temperature=0.3,
-            max_tokens=1000
+            max_tokens=1000,
+            func_name="generar_resumen_md",
         )
-        
-        md = resp.choices[0].message.content
         
         # Guardar archivo
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -9543,6 +9657,77 @@ def borrar_clips_antiguos(dias=7):
     
     return clips_borrados
 
+
+def borrar_clips_de_otros_dias(mostrar_ui=True):
+    """
+    Purga permanente al iniciar el escaneo: elimina TODAS las carpetas de clips
+    (marcador PROCESADO.txt) cuya fecha de generación no sea la del día actual.
+    Conserva los clips de hoy. No toca fuentes, reportes ni videoscheck.
+    Retorna (clips_borrados, carpetas_borradas).
+    """
+    func_name = "borrar_clips_de_otros_dias"
+    hoy = date.today()
+    clips_borrados = 0
+    carpetas_borradas = 0
+    if not os.path.isdir(CARPETA_PROCESADOS):
+        return 0, 0
+
+    def _fecha_generacion_carpeta(root):
+        # La fecha de generación va al final del nombre: c_<nombre>_YYYYmmdd_HHMMSS
+        m = re.search(r"_(\d{8})_\d{6}$", os.path.basename(root))
+        if m:
+            try:
+                return datetime.strptime(m.group(1), "%Y%m%d").date()
+            except ValueError:
+                pass
+        # Respaldo: línea 'Fecha creación:' dentro de PROCESADO.txt
+        try:
+            with open(os.path.join(root, "PROCESADO.txt"), "r", encoding="utf-8", errors="ignore") as f:
+                for linea in f:
+                    if "Fecha creación:" in linea:
+                        iso = linea.split("Fecha creación:", 1)[1].strip()
+                        return datetime.fromisoformat(iso).date()
+        except Exception:
+            pass
+        # Respaldo final: ctime del marcador
+        try:
+            return datetime.fromtimestamp(os.path.getctime(os.path.join(root, "PROCESADO.txt"))).date()
+        except Exception:
+            return None
+
+    for root, dirs, files in os.walk(CARPETA_PROCESADOS, topdown=True):
+        # No entrar en archivos de fuentes/tangenciales (no son clips)
+        dirs[:] = [d for d in dirs if d.lower() not in ("videoscheck", "archivos_fallidos", "procesados")]
+        if "PROCESADO.txt" not in files:
+            continue
+        fecha = _fecha_generacion_carpeta(root)
+        # Conservar si es de hoy o si no se pudo determinar la fecha (no borrar a ciegas)
+        if fecha is None or fecha == hoy:
+            continue
+        n_clips = 0
+        for _r, _d, _f in os.walk(root):
+            n_clips += sum(1 for x in _f if x.lower().endswith((".mp4", ".mp3")))
+        try:
+            shutil.rmtree(root)
+            carpetas_borradas += 1
+            clips_borrados += n_clips
+            log_info(
+                f"🗑️ Clips de otro día eliminados permanentemente: {os.path.basename(root)} "
+                f"({fecha.isoformat()} ≠ {hoy.isoformat()}) — {n_clips} clip(s)",
+                func_name,
+            )
+        except Exception as e:
+            log_warning(f"No se pudo borrar carpeta de clips {root}: {e}", func_name)
+        dirs[:] = []  # rama ya borrada; no descender
+
+    if carpetas_borradas and mostrar_ui:
+        st.info(
+            f"🗑️ **Purga de inicio de escaneo:** {clips_borrados} clip(s) de días anteriores "
+            f"eliminados permanentemente ({carpetas_borradas} carpeta(s)). Solo se conservan los de hoy."
+        )
+    return clips_borrados, carpetas_borradas
+
+
 # Mostrar mensaje si se cargaron términos automáticamente
 if st.session_state.terminos_continuos:
     # Extraer nombres de términos (soporta formato dict y string)
@@ -9595,7 +9780,7 @@ with col5:
 st.title("🎬 Análisis Automático de Videos y Audios — v6.8 Intrant ✅")
 st.info(
     f"🧠 **v6.8 Intrant** | Solo cliente **Intrant** (sin EDESUR/MINERD/Presidencia). "
-    f"Cadena: Kimi → GLM → Gemini/GPT-4o → DeepSeek. Preferido: **{obtener_etiqueta_motor_sesion()}**. "
+    f"Cadena IA: {CADENA_TEXTO_UI}. Preferido: **{obtener_etiqueta_motor_sesion()}**. "
     "Lun–vie: horarios de escaneo (sidebar). **06:00–09:00**, **21:00–24:00** y sáb/dom y CDN/TRA: todos."
 )
 st.markdown(f"📁 Carpeta: `{CARPETA_VIDEOS}` | 📱 Telegram: @AlertasIntrant | ☁️ Google Drive | 📧 Brevo Intrant")
@@ -10122,12 +10307,37 @@ st.markdown("""
 
 st.markdown("---")
 
+@st.cache_resource
+def _arrancar_api_analisishoy():
+    """Arranca una vez la API HTTP de Analisishoy para consumo en LAN."""
+    try:
+        return analisishoy_api.start_api_server(base_dir=CARPETA_PROCESADOS, port=8502)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 # === SIDEBAR CON ESTADÍSTICAS ===
 with st.sidebar:
     st.header("📊 Estadísticas de Sesión")
     st.metric("Videos encontrados", st.session_state.videos_encontrados)
     st.metric("Videos procesados", st.session_state.videos_procesados)
     st.metric("Clips generados", st.session_state.clips_generados)
+
+    st.markdown("---")
+    with st.expander("🔗 API Analisishoy (LAN)", expanded=False):
+        _api = _arrancar_api_analisishoy()
+        if _api.get("ok"):
+            st.caption("URL para consumir desde otra máquina en la LAN:")
+            st.code(_api["url"], language="text")
+            st.caption(f"Base: `{_api['base_url']}`")
+            st.caption("Endpoints: `/analisishoy/hoy` · `/analisishoy/<YYYYMMDD>` · `/analisishoy/hoy.md` · `/health`")
+            if _api.get("token_required"):
+                st.caption("🔒 Requiere cabecera `X-API-Key` (o `?token=`).")
+            else:
+                st.caption("🔓 Sin token (abierto en la LAN). Define `ANALISISHOY_API_TOKEN` para proteger.")
+            st.caption("Si la otra máquina no llega, permite el puerto 8502 en el Firewall de Windows (red privada).")
+        else:
+            st.warning(f"API no iniciada: {_api.get('error')}")
 
     st.markdown("---")
     st.header("🔌 Canales Intrant")
@@ -10208,22 +10418,33 @@ with st.sidebar:
 
     st.markdown("---")
     st.header("🧠 Motor de análisis")
-    st.caption("Default **Kimi**. Cadena: Kimi → GLM → Gemini/GPT-4o → DeepSeek.")
+    st.caption(f"Principal **DeepSeek**. Cadena: {CADENA_TEXTO_UI} (los demás solo si falla).")
+    if not deepseek_client:
+        st.warning("DeepSeek sin `DEEPSEEK_API_KEY`: se usará el siguiente motor de la cadena.")
+    if st.session_state.get("sidebar_ollama_preferencia") not in ("deepseek", "ollama_kimi", "ollama_glm", "gemini"):
+        st.session_state.sidebar_ollama_preferencia = MOTOR_IA_DEFAULT
     st.radio(
         "Empezar la cadena en",
-        options=["ollama_kimi", "ollama_glm", "gemini"],
+        options=["deepseek", "ollama_kimi", "ollama_glm", "gemini"],
         format_func=lambda x: {
-            "ollama_kimi": "Kimi K2.7 (default)",
+            "deepseek": "DeepSeek (principal)",
+            "ollama_kimi": "Kimi K2.7",
             "ollama_glm": "GLM 5.2",
             "gemini": "Gemini → GPT-4o",
         }.get(x, x),
         key="sidebar_ollama_preferencia",
         horizontal=True,
     )
+
+    def _reset_motor_deepseek():
+        st.session_state.ia_motor_sesion = MOTOR_IA_DEFAULT
+        st.session_state.ollama_activo_confirmado = False
+        st.session_state.sidebar_ollama_preferencia = MOTOR_IA_DEFAULT
+
     _col_oa, _col_ob = st.columns(2)
     with _col_oa:
         if st.button("Aplicar preferido", use_container_width=True):
-            _pref = st.session_state.get("sidebar_ollama_preferencia", "ollama_kimi")
+            _pref = st.session_state.get("sidebar_ollama_preferencia", MOTOR_IA_DEFAULT)
             if str(_pref).startswith("ollama_"):
                 _tag = OLLAMA_MODEL_GLM if _pref == "ollama_glm" else OLLAMA_MODEL_KIMI
                 if not verificar_ollama_disponible(_tag):
@@ -10234,16 +10455,12 @@ with st.sidebar:
                     st.success(f"Cadena desde: {MOTORES_IA_SESION[_pref]['label']}")
                     st.rerun()
             else:
-                st.session_state.ia_motor_sesion = "gemini"
+                st.session_state.ia_motor_sesion = _pref
                 st.session_state.ollama_activo_confirmado = False
-                st.success("Cadena desde: Gemini → GPT-4o → DeepSeek")
+                st.success(f"Cadena desde: {MOTORES_IA_SESION.get(_pref, {}).get('label', _pref)}")
                 st.rerun()
     with _col_ob:
-        if st.button("Reset a Kimi", use_container_width=True):
-            st.session_state.ia_motor_sesion = "ollama_kimi"
-            st.session_state.ollama_activo_confirmado = True
-            st.session_state.sidebar_ollama_preferencia = "ollama_kimi"
-            st.rerun()
+        st.button("Reset a DeepSeek", use_container_width=True, on_click=_reset_motor_deepseek)
     st.caption(f"Activo: **{obtener_etiqueta_motor_sesion()}**")
 
     # === Contador de uso Mistral/Voxtral ===
@@ -10361,7 +10578,7 @@ with st.sidebar:
     # Configuración de clips con auto-guardado
     st.markdown("**⏱️ Configuración de clips (segmento por idea):**")
     st.info(
-        "💡 La cadena **Kimi → DeepSeek → Gemini → GPT** elige el tramo de la idea "
+        f"💡 La cadena **{CADENA_TEXTO_UI}** elige el tramo de la idea "
         "(mín. 30s, máx. el tope). Ya no se rellena a 90s con basura."
     )
     
@@ -10369,7 +10586,7 @@ with st.sidebar:
         "Tope máximo del clip (segundos)",
         30, 90,
         min(90, max(30, int(st.session_state.get('duracion_clip', 90)))),
-        help="Tope superior. El segmento por idea dura entre 30s y este máximo (cadena Kimi→DeepSeek→Gemini→GPT).",
+        help=f"Tope superior. El segmento por idea dura entre 30s y este máximo (cadena {CADENA_TEXTO_UI}).",
     )
     # Alinear con CLIP_SEG_MAX_S (90)
     if nueva_duracion > 90:
@@ -12040,6 +12257,85 @@ def obtener_duracion(video_path):
     except Exception:
         return None
 
+
+def diagnosticar_media_ffprobe(media_path):
+    """
+    Returns (estado, detalle):
+    - 'ok': ffprobe lee el contenedor y la duración > 0
+    - 'corrupto': ffprobe no puede decodificarlo (p. ej. 'moov atom not found' = grabación cortada)
+    - 'sin_ffprobe': no se puede verificar
+    """
+    exe = _ruta_ejecutable_ffprobe()
+    if not exe:
+        return "sin_ffprobe", "ffprobe no disponible"
+    ruta = os.path.abspath(os.path.normpath(media_path))
+    if not os.path.isfile(ruta):
+        return "corrupto", "archivo no encontrado"
+    try:
+        res = subprocess.run(
+            [exe, "-v", "error", "-show_entries", "format=duration", "-of", "json", "-i", ruta],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            **_subprocess_no_window_kw(),
+        )
+    except Exception as e:
+        return "sin_ffprobe", f"ffprobe no se pudo ejecutar: {e}"
+    err = (res.stderr or "").strip()
+    if res.returncode != 0:
+        return "corrupto", (err.splitlines()[0] if err else f"ffprobe rc={res.returncode}")[:200]
+    try:
+        d = float(json.loads(res.stdout or "{}").get("format", {}).get("duration") or 0)
+    except Exception:
+        d = 0.0
+    if d <= 0:
+        return "corrupto", "duración 0 o ilegible"
+    return "ok", f"{d:.1f}s"
+
+
+def huella_media(media_path, bloque_bytes=1024 * 1024):
+    """Huella de contenido (tamaño + MD5 del primer y último MB) para detectar copias idénticas; None si no se puede leer."""
+    try:
+        tam = os.path.getsize(media_path)
+        h = hashlib.md5()
+        with open(media_path, "rb") as fh:
+            h.update(fh.read(bloque_bytes))
+            if tam > 2 * bloque_bytes:
+                fh.seek(tam - bloque_bytes)
+                h.update(fh.read(bloque_bytes))
+        return f"{tam}:{h.hexdigest()}"
+    except OSError:
+        return None
+
+
+def media_tiene_pista_audio(media_path):
+    """True si ffprobe encuentra al menos una pista de audio, False si no hay ninguna, None si no se puede verificar."""
+    exe = _ruta_ejecutable_ffprobe()
+    if not exe:
+        return None
+    ruta = os.path.abspath(os.path.normpath(media_path))
+    if not os.path.isfile(ruta):
+        return None
+    try:
+        res = subprocess.run(
+            [exe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", "-i", ruta],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            **_subprocess_no_window_kw(),
+        )
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    return bool((res.stdout or "").strip())
+
 def extraer_info_medio_hora(nombre_archivo):
     """
     Extrae el nombre del medio y la hora del nombre del archivo
@@ -12103,7 +12399,7 @@ def cargar_modelo_whisper_timestamps():
     """Intenta CUDA primero, fallback a CPU"""
     global _whisper_device_actual
     try:
-        m = WhisperModel("medium", device="cuda", compute_type="float16")
+        m = WhisperModel("medium", device="cuda", compute_type="int8_float16")
         _whisper_device_actual = "cuda"
         return m
     except Exception as e:
@@ -12137,8 +12433,9 @@ def _ui_status(level, message):
 
 def _transcribir_faster_whisper_con_segments(audio_path, model, func_name="transcribir_faster"):
     """Transcribe y retorna (texto, segments) en un solo pass"""
-    segments_iter, info = model.transcribe(
-        audio_path, language="es", beam_size=5, vad_filter=True, word_timestamps=False
+    pipe = BatchedInferencePipeline(model)
+    segments_iter, info = pipe.transcribe(
+        audio_path, language="es", beam_size=5, vad_filter=True, batch_size=4
     )
     textos = []
     segments_list = []
@@ -12295,6 +12592,26 @@ def transcribir_con_openai(audio_path):
         log_exception(func_name, e, f"Archivo: {audio_path}")
         raise
 
+def _openai_sin_credito_sesion():
+    try:
+        return bool(st.session_state.get("openai_sin_credito"))
+    except Exception:
+        return False
+
+
+def _marcar_openai_sin_credito_si_aplica(error):
+    txt = str(error).lower()
+    if "insufficient_quota" in txt or "credit_balance_exhausted" in txt:
+        try:
+            st.session_state.openai_sin_credito = True
+        except Exception:
+            pass
+        log_warning(
+            "OpenAI sin crédito: se omite como fallback de transcripción en esta sesión",
+            "transcribir_audio_hibrido",
+        )
+
+
 def transcribir_audio_hibrido(audio_path, indice_actual=None, total=None):
     """
     Sistema de transcripción con faster-whisper (local, GRATIS) como motor principal.
@@ -12308,6 +12625,8 @@ def transcribir_audio_hibrido(audio_path, indice_actual=None, total=None):
     indice_actual, total: opcionales; si se pasan, se muestra progreso tipo "24/56" para mayor control.
     """
     func_name = "transcribir_audio_hibrido"
+    tamaño_mb = 0.0
+    err_whisper = err_mistral = err_openai = None
     try:
         tamaño_mb = os.path.getsize(audio_path) / (1024 * 1024)
         
@@ -12330,6 +12649,7 @@ def transcribir_audio_hibrido(audio_path, indice_actual=None, total=None):
             log_info(f"Transcripción exitosa con {motor}", func_name)
             return result, motor, segments
         except Exception as whisper_error:
+            err_whisper = whisper_error
             err_str = str(whisper_error)[:80]
             es_cuda = "cublas" in err_str.lower() or "cuda" in err_str.lower() or "dll" in err_str.lower()
             if es_cuda:
@@ -12341,6 +12661,7 @@ def transcribir_audio_hibrido(audio_path, indice_actual=None, total=None):
                     log_info(f"Transcripción exitosa con faster-whisper CPU", func_name)
                     return result, "faster-whisper CPU", segments
                 except Exception as cpu_error:
+                    err_whisper = cpu_error
                     _ui_status("warning", f"⚠️ **faster-whisper CPU falló** → Activando **Voxtral (Mistral)**")
                     log_info(f"faster-whisper CPU falló ({cpu_error}) - Activando Voxtral", func_name)
             else:
@@ -12356,6 +12677,7 @@ def transcribir_audio_hibrido(audio_path, indice_actual=None, total=None):
             return result, "Mistral (Voxtral)", segments
             
         except Exception as mistral_error:
+            err_mistral = mistral_error
             _ui_status("warning", f"⚠️ **Voxtral falló** → Activando **FALLBACK a OpenAI Whisper**")
             log_info(f"Voxtral falló ({mistral_error}) - Activando FALLBACK a OpenAI", func_name)
             
@@ -12364,6 +12686,11 @@ def transcribir_audio_hibrido(audio_path, indice_actual=None, total=None):
                 diagnosticar_conectividad()
         
         # === PASO 3: OpenAI Whisper API (último fallback - no devuelve timestamps) ===
+        if _openai_sin_credito_sesion():
+            _ui_status("error", "❌ faster-whisper y Voxtral fallaron; OpenAI omitido (sin crédito)")
+            raise Exception(
+                f"Transcripción falló - faster-whisper: {err_whisper}, Voxtral: {err_mistral}, OpenAI: omitido (sin crédito)"
+            )
         _ui_status("info", f"📊 **FALLBACK 2:** Usando **OpenAI Whisper** (último recurso)")
         try:
             result = transcribir_con_openai(audio_path)
@@ -12371,14 +12698,15 @@ def transcribir_audio_hibrido(audio_path, indice_actual=None, total=None):
             log_info(f"Transcripción exitosa con OpenAI - timestamps se obtendrán aparte", func_name)
             return result, "OpenAI Whisper", None  # segments=None, main loop usará obtener_timestamps_whisper
         except Exception as openai_error:
+            err_openai = openai_error
+            _marcar_openai_sin_credito_si_aplica(openai_error)
             _ui_status("error", f"❌ **Las 3 opciones fallaron** — faster-whisper, Voxtral y OpenAI Whisper")
             
             if "getaddrinfo failed" in str(openai_error) or "Connection error" in str(openai_error):
                 st.error("🔍 **DIAGNÓSTICO COMPLETO:** Problemas de conectividad en APIs")
                 diagnosticar_conectividad()
             
-            log_exception(func_name, openai_error, f"Todas las opciones de transcripción fallaron")
-            raise Exception(f"Todas las opciones fallaron - faster-whisper: {whisper_error}, Voxtral: {mistral_error}, OpenAI: {openai_error}")
+            raise Exception(f"Todas las opciones fallaron - faster-whisper: {err_whisper}, Voxtral: {err_mistral}, OpenAI: {err_openai}")
         
     except Exception as e:
         log_exception(func_name, e, f"Archivo: {audio_path}, Tamaño: {tamaño_mb:.1f}MB")
@@ -12387,8 +12715,9 @@ def transcribir_audio_hibrido(audio_path, indice_actual=None, total=None):
 def transcribir_archivo_grande_mp3(audio_path, func_name):
     """Convierte archivos grandes a MP3 y los transcribe.
     Cadena: faster-whisper (local) → Voxtral (Mistral) → OpenAI Whisper"""
+    err_whisper = err_mistral = None
     try:
-        audio_mp3 = audio_path.replace('.wav', '_comprimido.mp3')
+        audio_mp3 = os.path.splitext(audio_path)[0] + '_comprimido.mp3'
         
         st.info(f"🔄 **Convirtiendo archivo grande a MP3:** {os.path.basename(audio_path)}")
         log_info(f"Convirtiendo archivo grande a MP3: {audio_path} -> {audio_mp3}", func_name)
@@ -12444,13 +12773,15 @@ def transcribir_archivo_grande_mp3(audio_path, func_name):
                 st.info(f"🧹 Archivo temporal MP3 eliminado")
             return result, f"{motor} (MP3 {tamaño_mp3_mb:.1f}MB)", segments
         except Exception as whisper_error:
+            err_whisper = whisper_error
             try:
                 result, segments = transcribir_con_faster_whisper_cpu(audio_mp3, return_segments=True)
                 st.success(f"✅ **faster-whisper CPU** completó transcripción del MP3 — **SIN COSTO**")
                 if os.path.exists(audio_mp3):
                     os.remove(audio_mp3)
                 return result, f"faster-whisper CPU (MP3 {tamaño_mp3_mb:.1f}MB)", segments
-            except Exception:
+            except Exception as cpu_error:
+                err_whisper = cpu_error
                 st.warning(f"⚠️ **faster-whisper falló** con MP3 → Activando **Voxtral**")
         
         # === PASO 2: Voxtral/Mistral con timestamps ===
@@ -12462,9 +12793,16 @@ def transcribir_archivo_grande_mp3(audio_path, func_name):
                 os.remove(audio_mp3)
             return result, f"Mistral (Voxtral) (MP3 {tamaño_mp3_mb:.1f}MB)", segments
         except Exception as mistral_error:
+            err_mistral = mistral_error
             st.warning(f"⚠️ **Voxtral falló** → Activando **OpenAI Whisper**")
         
         # === PASO 3: OpenAI Whisper (sin timestamps) ===
+        if _openai_sin_credito_sesion():
+            if os.path.exists(audio_mp3):
+                os.remove(audio_mp3)
+            raise Exception(
+                f"Transcripción MP3 falló - faster-whisper: {err_whisper}, Voxtral: {err_mistral}, OpenAI: omitido (sin crédito)"
+            )
         st.info(f"🧠 **Intentando OpenAI Whisper** (MP3 {tamaño_mp3_mb:.1f}MB)")
         try:
             result = transcribir_con_openai(audio_mp3)
@@ -12474,11 +12812,10 @@ def transcribir_archivo_grande_mp3(audio_path, func_name):
             return result, f"OpenAI Whisper (MP3 {tamaño_mp3_mb:.1f}MB)", None
             
         except Exception as openai_error:
+            _marcar_openai_sin_credito_si_aplica(openai_error)
             if os.path.exists(audio_mp3):
                 os.remove(audio_mp3)
-            
-            log_exception(func_name, openai_error, f"Las 3 opciones fallaron con archivo MP3")
-            raise Exception(f"Todas fallaron con MP3 - faster-whisper: {whisper_error}, Voxtral: {mistral_error}, OpenAI: {openai_error}")
+            raise Exception(f"Todas fallaron con MP3 - faster-whisper: {err_whisper}, Voxtral: {err_mistral}, OpenAI: {openai_error}")
                 
     except Exception as e:
         log_exception(func_name, e, f"Error procesando archivo grande: {audio_path}")
@@ -12894,16 +13231,13 @@ Mantén el resumen conciso pero informativo (máximo 200 palabras).
 """
 
     try:
-        resp = openai_client.chat.completions.create(
-            model="gpt-3.5-turbo",
-            messages=[
-                {"role": "system", "content": "Eres un asistente especializado en análisis de contenido audiovisual que genera resúmenes ejecutivos precisos."},
-                {"role": "user", "content": prompt}
-            ],
+        contenido_ia = _chat_cadena_resumen(
+            "Eres un asistente especializado en análisis de contenido audiovisual que genera resúmenes ejecutivos precisos.",
+            prompt,
             temperature=0.3,
-            max_tokens=1000
+            max_tokens=1000,
+            func_name="generar_resumen_video",
         )
-        contenido_ia = resp.choices[0].message.content
         
         # Asegurar que empiece con los términos detectados
         if not contenido_ia.startswith("**TÉRMINOS DETECTADOS:**"):
@@ -12960,16 +13294,13 @@ REGLAS:
 """
 
     try:
-        resp = openai_client.chat.completions.create(
-            model="gpt-3.5-turbo",
-            messages=[
-                {"role": "system", "content": f"Eres un asistente especializado en análisis de contenido audiovisual que genera resúmenes ejecutivos precisos para archivos de {tipo_archivo.lower()}."},
-                {"role": "user", "content": prompt}
-            ],
+        contenido_ia = _chat_cadena_resumen(
+            f"Eres un asistente especializado en análisis de contenido audiovisual que genera resúmenes ejecutivos precisos para archivos de {tipo_archivo.lower()}.",
+            prompt,
             temperature=0.3,
-            max_tokens=1000
+            max_tokens=1000,
+            func_name="generar_resumen_archivo",
         )
-        contenido_ia = resp.choices[0].message.content
         
         # Limpiar asteriscos de markdown si la IA los incluye
         contenido_ia = contenido_ia.replace('**', '').replace('*', '')
@@ -13322,6 +13653,83 @@ def obtener_horarios_escaneo_canal(canal):
     return slots if isinstance(slots, list) else []
 
 
+def extraer_fecha_desde_nombre(nombre_o_ruta):
+    """Fecha solo del nombre: YYYY-MM-DD / YYYY_MM_DD / YYYYMMDD. Sin mtime."""
+    base = os.path.basename(str(nombre_o_ruta or ""))
+    m = re.search(r"(?<!\d)(\d{4})[-_](\d{2})[-_](\d{2})(?!\d)", base)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            pass
+    m2 = re.search(r"(?<!\d)(\d{8})(?!\d)", base)
+    if m2:
+        try:
+            return datetime.strptime(m2.group(1), "%Y%m%d").date()
+        except ValueError:
+            pass
+    return None
+
+
+def extraer_fecha_calendario_archivo(nombre_o_ruta):
+    """
+    Fecha de calendario del medio: primero del nombre (YYYY-MM-DD / YYYY_MM_DD / YYYYMMDD),
+    si no hay patrón usable, mtime del archivo (hora local).
+    """
+    fecha_nom = extraer_fecha_desde_nombre(nombre_o_ruta)
+    if fecha_nom is not None:
+        return fecha_nom
+    path = str(nombre_o_ruta or "")
+    if path and not os.path.isabs(path):
+        path = os.path.join(CARPETA_VIDEOS, path)
+    try:
+        if path and os.path.isfile(path):
+            return datetime.fromtimestamp(os.path.getmtime(path)).date()
+    except OSError:
+        pass
+    return None
+
+
+def video_pasa_filtro_dia_actual(nombre_o_ruta):
+    """
+    Solo se procesan medios del día actual.
+    La fecha del NOMBRE manda; si no hay fecha en el nombre, se usa mtime.
+    Retorna (ok: bool, motivo: str).
+    """
+    hoy = date.today()
+    fecha_nom = extraer_fecha_desde_nombre(nombre_o_ruta)
+    if fecha_nom is not None:
+        if fecha_nom != hoy:
+            return False, f"nombre {fecha_nom.isoformat()} ≠ hoy {hoy.isoformat()}"
+        return True, f"día OK (nombre) — {fecha_nom.isoformat()}"
+    fecha_vid = extraer_fecha_calendario_archivo(nombre_o_ruta)
+    if fecha_vid is None:
+        return False, "sin fecha en el nombre ni mtime usable"
+    if fecha_vid != hoy:
+        return False, f"mtime {fecha_vid.isoformat()} ≠ hoy {hoy.isoformat()}"
+    return True, f"día OK (mtime) — {fecha_vid.isoformat()}"
+
+
+def aplicar_filtro_solo_hoy_o_borrar(archivo_path, mostrar_ui=False, func_name=None):
+    """
+    Primer gate del pipeline: si el video/audio NO es de hoy → borrar YA y no procesar.
+    Retorna True si el archivo sigue existiendo y es de hoy; False si se omitió/borró.
+    """
+    if not archivo_path or not os.path.isfile(archivo_path):
+        return False
+    ok_dia, motivo_dia = video_pasa_filtro_dia_actual(archivo_path)
+    if ok_dia:
+        return True
+    eliminar_video_fuera_de_dia(archivo_path, motivo_dia, mostrar_ui=mostrar_ui)
+    if func_name:
+        try:
+            rel = os.path.relpath(archivo_path, CARPETA_VIDEOS)
+        except Exception:
+            rel = os.path.basename(str(archivo_path))
+        log_info(f"🗑️ Video no es de hoy (eliminado inmediato): {rel} — {motivo_dia}", func_name)
+    return False
+
+
 def video_pasa_filtro_escaneo_horario(nombre_o_ruta):
     """
     Filtro de escaneo por canal/horario (p. ej. Teleantillas solo mañana).
@@ -13572,6 +13980,19 @@ def eliminar_video_fuera_horario(archivo_path, motivo_horario, mostrar_ui=True):
     return ok
 
 
+def eliminar_video_fuera_de_dia(archivo_path, motivo_dia, mostrar_ui=True):
+    """Borra de inmediato un video/audio que no es del día actual."""
+    ok, _msg = borrar_video_origen_permanente(
+        archivo_path,
+        motivo=f"no es del día actual — {motivo_dia}",
+        mostrar_ui=mostrar_ui,
+        registrar=True,
+    )
+    if ok:
+        st.session_state.ciclo_borrados_dia = int(st.session_state.get("ciclo_borrados_dia") or 0) + 1
+    return ok
+
+
 def archivo_video_escritura_estable(path, gracia_seg=None):
     """True si el archivo no se ha modificado en `gracia_seg` (ya no está creciendo/grabando)."""
     gracia = GRACIA_ESCRITURA_VIDEO_SEG if gracia_seg is None else int(gracia_seg)
@@ -13655,13 +14076,16 @@ def post_procesar_video_origen(archivo_path, rel, coincidencias_items, menciones
 
 def _mostrar_resumen_borrados_ciclo():
     n_h = int(st.session_state.get("ciclo_borrados_horario") or 0)
+    n_d = int(st.session_state.get("ciclo_borrados_dia") or 0)
     n_s = int(st.session_state.get("ciclo_borrados_sin_match") or 0)
     n_m = int(st.session_state.get("ciclo_movidos_procesados") or 0)
     n_c = int(st.session_state.get("ciclo_borrados_corruptos") or 0)
     n_u = len(st.session_state.get("videos_en_uso_fin_ciclo_ui") or [])
-    if not (n_h or n_s or n_m or n_c or n_u):
+    if not (n_h or n_d or n_s or n_m or n_c or n_u):
         return
     st.markdown("### 🧹 Resumen de limpieza del ciclo")
+    if n_d:
+        st.info(f"🗑️ **{n_d}** video(s) eliminados por **no ser del día actual**")
     if n_h:
         st.info(f"🗑️ **{n_h}** video(s) eliminados por estar **fuera de horario**")
     if n_s:
@@ -13804,6 +14228,11 @@ def buscar_videos_nuevos_optimizado(procesados, func_name):
                     archivos_escaneados += 1
                     
                     try:
+                        # GATE 0: solo videos de HOY — borrar el resto de inmediato (antes de tamaño/caché)
+                        if not aplicar_filtro_solo_hoy_o_borrar(path_full, mostrar_ui=False, func_name=func_name):
+                            archivos_cache.pop(path_full, None)
+                            continue
+
                         rel_path_early = os.path.relpath(path_full, CARPETA_VIDEOS)
                         nombre_solo_early = os.path.basename(rel_path_early)
                         salto_por_cache_valido = False
@@ -13932,12 +14361,8 @@ def buscar_videos_nuevos_optimizado(procesados, func_name):
                             log_info(f"⏭️ Video fuera de horario (eliminado): {rel_path} — {motivo_horario}", func_name)
                             continue
                         
-                        # OPTIMIZACIÓN 6: Verificar fecha del archivo (SOLO para caché, no para filtrar)
+                        # OPTIMIZACIÓN 6: stats para caché (el filtro de día ya se aplicó arriba)
                         file_stat = os.stat(path_full)
-                        file_mtime = max(file_stat.st_mtime, file_stat.st_ctime)
-                        
-                        # NOTA: No filtrar por fecha del archivo, solo verificar si ya está procesado
-                        # La lógica anterior estaba excluyendo archivos que deberían procesarse
                         
                         # ¡Este archivo es NUEVO y debe procesarse!
                         nuevos.append(path_full)
@@ -14037,6 +14462,9 @@ def buscar_videos_tradicional(procesados, func_name):
             if file.lower().endswith((".mp4", ".mp3", ".wav", ".aac", ".m4a", ".flac")):
                 path_full = os.path.join(root, file)
                 try:
+                    # Solo hoy: borrar de inmediato antes de tamaño / cola
+                    if not aplicar_filtro_solo_hoy_o_borrar(path_full, mostrar_ui=False, func_name=func_name):
+                        continue
                     file_size = os.path.getsize(path_full)
                     if file_size >= TAMANO_MINIMO_BYTES:
                         archivos.append(path_full)
@@ -14064,6 +14492,8 @@ def buscar_videos_tradicional(procesados, func_name):
         if es_archivo_fallido(rel_path) or es_archivo_fallido(nombre_archivo_solo):
             continue
         if rel_path not in procesados and nombre_archivo_solo not in procesados:
+            if not aplicar_filtro_solo_hoy_o_borrar(f, mostrar_ui=False, func_name=func_name):
+                continue
             ok_horario, motivo_horario = video_pasa_filtro_escaneo_horario(f)
             if not ok_horario:
                 eliminar_video_fuera_horario(f, motivo_horario, mostrar_ui=False)
@@ -14124,6 +14554,8 @@ def escanear_carpeta_completa():
     archivos_muy_pequeños = 0
     archivos_fuera_horario = 0
     archivos_fuera_horario_lista = []
+    archivos_fuera_dia = 0
+    archivos_fuera_dia_lista = []
     
     # Cargar lista de archivos ya procesados
     procesados = cargar_procesados()
@@ -14177,6 +14609,14 @@ def escanear_carpeta_completa():
                     videos_encontrados += 1
                 elif es_archivo_audio(file):
                     audios_encontrados += 1
+
+                # Solo hoy: borrar de inmediato (antes de tamaño / cola)
+                ok_dia, motivo_dia = video_pasa_filtro_dia_actual(path_full)
+                if not ok_dia:
+                    archivos_fuera_dia += 1
+                    archivos_fuera_dia_lista.append((rel_path, motivo_dia))
+                    eliminar_video_fuera_de_dia(path_full, motivo_dia, mostrar_ui=False)
+                    continue
                 
                 # Verificar tamaño (sin dejar archivos eternos bajo el umbral)
                 try:
@@ -14366,6 +14806,9 @@ def escanear_carpeta_completa():
                         and not es_archivo_fallido(rel_path)
                         and not es_archivo_fallido(nombre_archivo_solo)
                     ):
+                        ok_dia, _motivo_d = video_pasa_filtro_dia_actual(path_full)
+                        if not ok_dia:
+                            continue
                         ok_horario, _motivo_h = video_pasa_filtro_escaneo_horario(path_full)
                         if ok_horario:
                             archivos_nuevos_lista.append(rel_path)
@@ -14404,8 +14847,27 @@ def escanear_carpeta_completa():
                         lf.write(f"- {rel}\n")
             except Exception as e:
                 log_warning(f"No se pudo escribir omitidos en log: {e}", func_name)
+
+        if archivos_fuera_dia_lista:
+            with st.expander(f"🗑️ Eliminados por no ser del día actual ({archivos_fuera_dia})"):
+                for rel, motivo in archivos_fuera_dia_lista[:50]:
+                    st.text(f"🗑️ {rel} — {motivo}")
+                if len(archivos_fuera_dia_lista) > 50:
+                    st.text(f"... y {len(archivos_fuera_dia_lista) - 50} más")
+
+        if archivos_fuera_horario_lista:
+            with st.expander(f"🗑️ Eliminados fuera de horario ({archivos_fuera_horario})"):
+                for rel, motivo in archivos_fuera_horario_lista[:50]:
+                    st.text(f"🗑️ {rel} — {motivo}")
+                if len(archivos_fuera_horario_lista) > 50:
+                    st.text(f"... y {len(archivos_fuera_horario_lista) - 50} más")
         
-        log_info(f"Escaneo completado: {total_archivos} total, {archivos_nuevos} nuevos, {archivos_procesados} procesados", func_name)
+        log_info(
+            f"Escaneo completado: {total_archivos} total, {archivos_nuevos} nuevos, "
+            f"{archivos_procesados} procesados, {archivos_fuera_dia} fuera de día, "
+            f"{archivos_fuera_horario} fuera de horario",
+            func_name,
+        )
         
         return {
             'total_archivos': total_archivos,
@@ -14417,6 +14879,8 @@ def escanear_carpeta_completa():
             'archivos_muy_pequeños_lista': archivos_muy_pequenos_lista,
             'archivos_fuera_horario': archivos_fuera_horario,
             'archivos_fuera_horario_lista': archivos_fuera_horario_lista,
+            'archivos_fuera_dia': archivos_fuera_dia,
+            'archivos_fuera_dia_lista': archivos_fuera_dia_lista,
             'procesados': procesados,
             'archivos_nuevos_lista': archivos_nuevos_lista
         }
@@ -14455,6 +14919,160 @@ def _countdown_seguro(container, segundos, mensaje_template, func_name="countdow
         pass
     return True  # Completó normalmente
 
+
+# ===========================================================================
+# EVALUACIÓN FACIAL AUTOMÁTICA tras el escaneo de audio
+# ---------------------------------------------------------------------------
+# Lógica acordada: primero los escaneos de audio/términos (como siempre); al
+# terminar el ciclo, sobre los videos que DIERON match se busca el rostro de
+# TODOS los funcionarios de la galería (evaluando el video completo) y se añade
+# una línea "Aparición facial (auto)" al JSONL de Analisishoy. 100% aditivo:
+# no borra, no mueve ni alerta. Se deduplica por día para no repetir.
+# ===========================================================================
+def _ruta_done_facial_hoy():
+    return os.path.join(CARPETA_PROCESADOS, f"facial_auto_done_{datetime.now().strftime('%Y%m%d')}.json")
+
+
+def _cargar_done_facial_hoy():
+    try:
+        p = _ruta_done_facial_hoy()
+        if os.path.exists(p):
+            return set(json.load(open(p, encoding="utf-8")).get("hechos", []))
+    except Exception:
+        pass
+    return set()
+
+
+def _registrar_done_facial(rel):
+    try:
+        p = _ruta_done_facial_hoy()
+        d = json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {"hechos": []}
+        if rel not in d["hechos"]:
+            d["hechos"].append(rel)
+            json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _ruta_videoscheck(nombre_o_rel):
+    """Ruta de la copia en videoscheck para un video (fallback si la fuente ya se movió)."""
+    try:
+        bn = os.path.basename(nombre_o_rel)
+        base = os.path.splitext(bn)[0]
+        cand = os.path.join(CARPETA_VIDEOSCHECK, base, bn)
+        if os.path.exists(cand):
+            return cand
+    except Exception:
+        pass
+    return None
+
+
+def _evaluar_galeria_facial_tras_escaneo(videos_procesados_data, contenedor=None,
+                                         func_name="facial_auto"):
+    """Tras un escaneo de audio, busca los rostros de la galería en los videos con match."""
+    cont = contenedor
+    try:
+        if not st.session_state.get("facial_auto_enabled", True):
+            return
+        okm, _msgm = reconocimiento_fac.modelos_listos()
+        if not okm:
+            return
+        try:
+            personas = reconocimiento_fac.listar_personas()
+        except Exception:
+            personas = []
+        if not personas:
+            log_info("Galería facial vacía: sin funcionarios que evaluar tras el escaneo.", func_name)
+            return
+        refs = {}
+        for p in personas:
+            e = reconocimiento_fac.cargar_embeddings(p.get("nombre"))
+            if e is not None:
+                refs[p["nombre"]] = e
+        if not refs:
+            return
+
+        done = _cargar_done_facial_hoy()
+        targets, vistos = [], set()
+        for d in (videos_procesados_data or []):
+            if not d.get("coincidencias_items"):
+                continue  # solo videos que dieron match de términos
+            rel = d.get("nombre_archivo") or ""
+            if not rel or rel in done:
+                continue
+            ruta = d.get("ruta_abs") or os.path.join(CARPETA_VIDEOS, rel)
+            if not os.path.exists(ruta):
+                ruta = _ruta_videoscheck(rel) or ruta
+            if not os.path.exists(ruta) or ruta in vistos:
+                continue
+            vistos.add(ruta)
+            targets.append((rel, ruta))
+
+        try:
+            max_v = int(st.session_state.get("facial_auto_max", 12))
+        except Exception:
+            max_v = 12
+        targets = targets[:max_v]
+        if not targets:
+            return
+
+        umbral = float(st.session_state.get("facial_auto_umbral", reconocimiento_fac.UMBRAL_SIM))
+        paso = float(st.session_state.get("facial_auto_paso", reconocimiento_fac.PASA_SEG))
+        log_info(f"Pase facial automático: {len(targets)} video(s) con match x "
+                 f"{len(refs)} funcionario(s) (paso {paso}s, umbral {umbral})", func_name)
+        if cont is None:
+            cont = st.empty()
+
+        total_hits = 0
+        for i, (rel, ruta) in enumerate(targets, 1):
+            try:
+                cont.info(f"🧠 Evaluando rostros de la galería (auto) **[{i}/{len(targets)}]**: `{rel[:55]}`")
+            except Exception:
+                pass
+            try:
+                rmap = reconocimiento_fac.evaluar_galeria_en_videos(
+                    [ruta], refs, umbral=umbral, paso=paso)
+            except Exception as e:
+                log_warning(f"facial_auto {rel}: {e}", func_name)
+                rmap = {}
+            for nombre, r in (rmap.get(ruta) or {}).items():
+                if not isinstance(r, dict):
+                    continue
+                for w in (r.get("ventanas") or []):
+                    total_hits += 1
+                    try:
+                        _append_analisishoy_jsonl(
+                            rel, f"persona:{nombre}",
+                            contexto_termino="",
+                            resumen_ejecutivo=(f"Aparición facial (auto) {w['inicio']:.0f}-"
+                                               f"{w['fin']:.0f}s sim={w['sim_max']:.2f}"),
+                            transcripcion_completa="",
+                            info_medio=os.path.splitext(rel)[0],
+                            tipo_archivo="Aparición facial (auto)",
+                            deteccion="facial_auto", origen="post_escaneo_audio",
+                            persona=nombre, similitud=w["sim_max"],
+                            ventana=[w["inicio"], w["fin"]])
+                    except Exception as e:
+                        log_warning(f"facial_auto jsonl: {e}", func_name)
+            _registrar_done_facial(rel)
+
+        try:
+            cont.success(f"✅ Pase facial automático: {len(targets)} video(s) evaluados, "
+                         f"{total_hits} aparición(es) de la galería.")
+        except Exception:
+            pass
+        log_info(f"Pase facial automático terminado: {len(targets)} video(s), {total_hits} hit(s)",
+                 func_name)
+    except Exception as e:
+        log_warning(f"facial_auto (global): {e}", func_name)
+    finally:
+        try:
+            if cont is not None:
+                cont.empty()
+        except Exception:
+            pass
+
+
 def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
     func_name = "buscar_y_procesar_videos"
     mostrar_solo_relevantes = st.session_state.get('mostrar_solo_actual_relevantes', True)
@@ -14473,6 +15091,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
 
     # Contadores de borrados/movimientos/en-uso de este ciclo (para resumen UI)
     st.session_state.ciclo_borrados_horario = 0
+    st.session_state.ciclo_borrados_dia = 0
     st.session_state.ciclo_borrados_sin_match = 0
     st.session_state.ciclo_movidos_procesados = 0
     st.session_state.videos_borrados_ui = []
@@ -14492,6 +15111,12 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
         st.warning("⚠️ No hay términos para analizar (configura términos o activa entidades en el sidebar: 🏢 Análisis por entidad).")
         st.session_state.procesamiento_en_curso = False
         return
+
+    # === PURGA PERMANENTE DE CLIPS DE OTROS DÍAS AL INICIAR EL ESCANEO ===
+    try:
+        borrar_clips_de_otros_dias(mostrar_ui=True)
+    except Exception as e_purga:
+        log_warning(f"Purga de clips de otros días falló: {e_purga}", func_name)
 
     # === ESCANEO COMPLETO ANTES DE PROCESAR ===
     st.markdown("---")
@@ -14621,9 +15246,13 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
     if not nuevos:
         _mostrar_resumen_borrados_ciclo()
         n_bh = int(st.session_state.get("ciclo_borrados_horario") or 0)
+        n_bd = int(st.session_state.get("ciclo_borrados_dia") or 0)
         n_sm = int(st.session_state.get("ciclo_borrados_sin_match") or 0)
-        if n_bh or n_sm:
-            st.info(f"🧹 Ciclo sin videos nuevos: {n_bh} borrados por horario, {n_sm} borrados sin match.")
+        if n_bh or n_bd or n_sm:
+            st.info(
+                f"🧹 Ciclo sin videos nuevos: {n_bd} borrados por día, "
+                f"{n_bh} borrados por horario, {n_sm} borrados sin match."
+            )
         st.info("✅ No hay videos nuevos para procesar después del escaneo")
         st.session_state.procesamiento_en_curso = False
         return
@@ -14690,6 +15319,15 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
         
             # BLOQUE TRY-EXCEPT GENERAL PARA CADA ARCHIVO
             try:
+                if not os.path.isfile(archivo_path):
+                    log_debug(f"Ya no existe (borrado fuera de la app), se omite: {rel}", func_name)
+                    continue
+
+                ok_dia_loop, motivo_dia_loop = video_pasa_filtro_dia_actual(archivo_path)
+                if not ok_dia_loop:
+                    eliminar_video_fuera_de_dia(archivo_path, motivo_dia_loop)
+                    continue
+
                 ok_horario_loop, motivo_horario_loop = video_pasa_filtro_escaneo_horario(archivo_path)
                 if not ok_horario_loop:
                     eliminar_video_fuera_horario(archivo_path, motivo_horario_loop)
@@ -14698,6 +15336,22 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                 if not es_archivo_media(archivo_path):
                     log_warning(f"Tipo de archivo no soportado, omitido: {rel}", func_name)
                     continue
+
+                if archivo_video_escritura_estable(archivo_path):
+                    huella = huella_media(archivo_path)
+                    huellas_vistas = st.session_state.setdefault("huellas_media_vistas", {})
+                    original = huellas_vistas.get(huella) if huella else None
+                    if original and original != rel:
+                        log_warning(f"Copia idéntica de {original}, no se procesa — se elimina: {rel}", func_name)
+                        borrar_video_origen_permanente(
+                            archivo_path,
+                            motivo=f"copia idéntica de {original} (grabación repetida)",
+                            mostrar_ui=True,
+                            registrar=True,
+                        )
+                        continue
+                    if huella:
+                        huellas_vistas[huella] = rel
 
                 es_video = es_archivo_video(archivo_path)
                 es_audio = es_archivo_audio(archivo_path)
@@ -14746,6 +15400,26 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         st.session_state.videos_procesados += 1
                         continue
                 elif dur_total is None:
+                    estado_media, detalle_media = diagnosticar_media_ffprobe(archivo_path)
+                    if estado_media == "corrupto":
+                        if not archivo_video_escritura_estable(archivo_path):
+                            encolar_video_en_uso_fin_ciclo(
+                                archivo_path, rel,
+                                f"aún sin cerrar ({detalle_media}) — probablemente grabando",
+                                cola_en_uso,
+                            )
+                            continue
+                        log_warning(f"Archivo dañado (no decodificable), se elimina: {rel} — {detalle_media}", func_name)
+                        borrar_video_origen_permanente(
+                            archivo_path,
+                            motivo=f"dañado/incompleto, no decodificable — {detalle_media}",
+                            mostrar_ui=True,
+                            registrar=True,
+                        )
+                        st.session_state.ciclo_borrados_corruptos = int(
+                            st.session_state.get("ciclo_borrados_corruptos") or 0
+                        ) + 1
+                        continue
                     st.warning(
                         f"⚠️ No se pudo leer la duración con ffprobe: `{rel}`. "
                         "Se continúa el análisis. Si **ffmpeg** no está instalado, añade su carpeta `bin` al PATH o define "
@@ -14753,6 +15427,19 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         "ffprobe también fallará (revisa el log `debug_*.log`)."
                     )
                     log_warning(f"duración desconocida (ffprobe), se analiza igual: {rel}", func_name)
+
+                if not es_audio and media_tiene_pista_audio(archivo_path) is False:
+                    log_warning(f"Video sin pista de audio, no se puede transcribir — se elimina: {rel}", func_name)
+                    borrar_video_origen_permanente(
+                        archivo_path,
+                        motivo="video sin pista de audio (grabación solo imagen), no transcribible",
+                        mostrar_ui=True,
+                        registrar=True,
+                    )
+                    st.session_state.ciclo_borrados_corruptos = int(
+                        st.session_state.get("ciclo_borrados_corruptos") or 0
+                    ) + 1
+                    continue
 
                 # Extraer/convertir audio según el tipo de archivo
                 progress_bar.progress(20, text="🎧 Procesando audio...")
@@ -14923,6 +15610,20 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         )
                         continue
                     _ui_transient("error", f"❌ Error en transcripción: {e}")
+                    fallos_tx = st.session_state.setdefault("fallos_transcripcion_por_archivo", {})
+                    fallos_tx[rel] = int(fallos_tx.get(rel, 0)) + 1
+                    if fallos_tx[rel] >= MAX_FALLOS_TRANSCRIPCION:
+                        guardar_archivo_fallido(
+                            nombre_archivo=rel,
+                            error_mensaje=f"Transcripción falló {fallos_tx[rel]} veces: {e}",
+                            archivo_path=archivo_path,
+                        )
+                        fallos_tx.pop(rel, None)
+                    else:
+                        log_warning(
+                            f"Transcripción falló ({fallos_tx[rel]}/{MAX_FALLOS_TRANSCRIPCION}), se reintentará: {rel}",
+                            func_name,
+                        )
                     continue
                 elapsed_mistral = time.time() - start
 
@@ -15205,7 +15906,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         idea_central_gemini = ""
                     
                         try:
-                            # Cadena Kimi → DeepSeek → Gemini → GPT: segmento por idea (30–90s)
+                            # Cadena DeepSeek → Kimi → GLM → Gemini → GPT: segmento por idea (30–90s)
                             segmento_gemini = determinar_segmento_inteligente_sesion(
                                 transcripcion_con_timestamps=segments_timestamps,
                                 termino_encontrado=termino,
@@ -15361,7 +16062,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                                 momento_termino - 15, momento_termino + 15,
                                 momento_termino, CLIP_SEG_MIN_S, CLIP_SEG_MAX_S,
                             )
-                            razon_segmento = "Fallback 30s (cadena Kimi→DeepSeek→Gemini→GPT falló)"
+                            razon_segmento = f"Fallback 30s (cadena {CADENA_TEXTO_UI} falló)"
                             idea_central_gemini = mejor_texto_contexto or ""
                             texto_idea_seg = _texto_idea_desde_segmentos(
                                 segments_timestamps, inicio, fin_clip
@@ -16058,6 +16759,7 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
                         terminos_encontrados = list(set([item['termino'] for item in coincidencias_items]))
                         videos_procesados_data.append({
                             'nombre_archivo': rel,
+                            'ruta_abs': archivo_path,
                             'tipo_archivo': tipo_archivo,
                             'resumen_archivo': resumen_archivo,
                             'terminos_encontrados': terminos_encontrados,
@@ -16440,6 +17142,11 @@ def buscar_y_procesar_videos(duracion_clip=90, buffer_anterior=30):
     st.markdown("---")
     st.success(f"✅ **CICLO COMPLETADO** - {len(videos_procesados_data)} archivos procesados en este ciclo")
     _mostrar_resumen_borrados_ciclo()
+
+    # === EVALUACIÓN FACIAL AUTOMÁTICA sobre los videos que dieron match de términos ===
+    _facial_cont = st.empty()
+    _evaluar_galeria_facial_tras_escaneo(videos_procesados_data, contenedor=_facial_cont,
+                                         func_name=func_name)
     
     # Contar ciclo
     if 'loop_ciclo_numero' not in st.session_state:
@@ -16919,7 +17626,7 @@ with col2:
 st.markdown("---")
 
 # Tabs para diferentes vistas
-tab1, tab2, tab3, tab4 = st.tabs(["🎬 Todos los Clips", "🆕 Clips de Sesión", "📊 Análisis", "🏢 Entidades y Rutas"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["🎬 Todos los Clips", "🆕 Clips de Sesión", "📊 Análisis", "🏢 Entidades y Rutas", "👤 Funcionario por foto"])
 
 with tab1:
     # Mostrar todos los clips disponibles
@@ -17536,6 +18243,278 @@ if st.session_state.running:
 
 # === AUTO-REFRESH PARA BÚSQUEDA CONTINUA ===
 # El auto-refresh ahora se maneja en la lógica principal de procesamiento continuo
+
+# ====== 👤 BÚSQUEDA POR FOTO (facial + OCR de rótillo) ======
+def _cortar_segmento_facial(video_path, ini, fin, destino, ffmpeg_exe):
+    """Recorta [ini,fin] con ffmpeg (-c copy, rápido). Devuelve True si quedó el archivo."""
+    dur = max(1.0, float(fin) - float(ini))
+    cmd = [ffmpeg_exe, "-y", "-ss", f"{ini:.2f}", "-i", video_path, "-t", f"{dur:.2f}",
+           "-c", "copy", "-avoid_negative_ts", "1", destino]
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, **_subprocess_no_window_kw())
+        return os.path.exists(destino) and os.path.getsize(destino) > 0
+    except Exception as e:
+        log_warning(f"No se pudo recortar clip facial [{ini:.1f}-{fin:.1f}]: {e}", "facial_cut")
+        return False
+
+
+with tab5:
+    st.markdown("### 👤 Buscar funcionario por foto")
+    st.caption(
+        "Sube 3-5 fotos del funcionario. Se buscan sus **apariciones en pantalla** (facial: YuNet + SFace) "
+        "y se lee el **rótillo** (OCR) dentro de cada ventana. Esta pestaña **no borra** los videos fuente "
+        "ni envía alertas; solo escribe clips e informes en la carpeta de procesados."
+    )
+
+    _ok_m, _msg_m = reconocimiento_fac.modelos_listos()
+    if not _ok_m:
+        st.error(f"⚠️ Modelos faciales no disponibles: {_msg_m}")
+    else:
+        st.success("Modelos faciales listos (YuNet + SFace, CPU).")
+
+        _rerun = getattr(st, "rerun", None) or st.experimental_rerun
+
+        # -------------------------------------------------------------------
+        # A) GALERÍA PERSISTENTE: registrar 5 caras por funcionario y reutilizarlas
+        # -------------------------------------------------------------------
+        st.markdown("#### 🗂️ Galería de funcionarios")
+        st.caption("Registra a un funcionario **una sola vez** (3-5 fotos). Sus caras quedan guardadas "
+                   "en `funcionarios.json` y puedes reutilizarlas en cualquier búsqueda sin volver a subirlas.")
+        g1, g2 = st.columns([1, 1])
+        with g1:
+            nuevo_nombre = st.text_input("➕ Nuevo funcionario (nombre)", "", key="fac_reg_nombre")
+            nuevas_fotos = st.file_uploader(
+                "📷 Fotos (3-5, cara visible)",
+                type=["jpg", "jpeg", "png", "webp", "bmp"],
+                accept_multiple_files=True, key="fac_reg_fotos")
+            if st.button("💾 Guardar en la galería", key="fac_reg_guardar"):
+                if not nuevo_nombre.strip():
+                    st.warning("Escribe el nombre del funcionario.")
+                elif not nuevas_fotos:
+                    st.warning("Sube al menos una foto con la cara visible.")
+                else:
+                    _lg = lambda m: log_info(m, "facial") if m else None
+                    with st.spinner("Inscribiendo caras…"):
+                        ok, msg, _n = reconocimiento_fac.guardar_persona(
+                            nuevo_nombre.strip(), [f.getvalue() for f in nuevas_fotos], log=_lg)
+                    if ok:
+                        st.success(f"✅ {msg}")
+                        _rerun()
+                    else:
+                        st.error(f"❌ {msg}")
+        with g2:
+            _personas = reconocimiento_fac.listar_personas()
+            if _personas:
+                st.markdown("**Registrados:**")
+                for _p in _personas:
+                    st.write(f"• **{_p['nombre']}** — {_p['n_caras']} cara(s) · {_p['fecha']}")
+                _nombres = [p["nombre"] for p in _personas]
+                del_nombre = st.selectbox("Selecciona para eliminar", _nombres, key="fac_del_sel")
+                if st.button("🗑️ Eliminar de la galería", key="fac_del_btn"):
+                    ok, msg = reconocimiento_fac.eliminar_persona(del_nombre)
+                    (st.success if ok else st.error)(msg)
+                    if ok:
+                        _rerun()
+            else:
+                st.info("Aún no hay funcionarios guardados. Registra uno a la izquierda "
+                        "o busca directamente con fotos sueltas (abajo).")
+
+        st.markdown("---")
+        st.markdown("#### ♻️ Evaluación automática tras cada escaneo de audio")
+        st.caption(
+            "Cuando el escaneo de audio/términos termina, se toman los **videos que dieron match** "
+            "y se busca el rostro de **todos los funcionarios de la galería** en el video completo "
+            "(una pasada por video, muestreo cada N s). El resultado se añade a "
+            "`Analisishoy_<fecha>.jsonl` como `Aparición facial (auto)`. Es **solo lectura**: no borra, "
+            "no mueve ni envía alertas. Cada video se evalúa **una vez por día**."
+        )
+        _fa_on = st.toggle("Activar pase facial automático tras cada escaneo", value=True,
+                           key="facial_auto_enabled")
+        fca, fcb, fcc = st.columns(3)
+        _fa_umbral = fca.slider("Similitud mínima (auto)", 0.30, 0.70,
+                                float(reconocimiento_fac.UMBRAL_SIM), 0.01, key="facial_auto_umbral")
+        _fa_paso = fcb.slider("Muestrear cada (s)", 1.0, 30.0,
+                             float(reconocimiento_fac.PASA_SEG), 1.0, key="facial_auto_paso")
+        _fa_max = fcc.slider("Máx. videos con match por ciclo", 1, 50, 12, key="facial_auto_max")
+        try:
+            _done = len(_cargar_done_facial_hoy())
+        except Exception:
+            _done = 0
+        st.caption(f"🧮 Hoy ya evaluados: **{_done}** video(s) · galería: "
+                   f"**{len(reconocimiento_fac.listar_personas())}** funcionario(s).")
+        if _done and st.button("🔄 Re-evaluar hoy (borrar el registro de videos ya hechos)",
+                               key="facial_auto_reset"):
+            try:
+                _rp = _ruta_done_facial_hoy()
+                if os.path.exists(_rp):
+                    os.remove(_rp)
+                st.success("Registro de videos evaluados hoy borrado. En el próximo escaneo volverán a evaluarse.")
+            except Exception as e:
+                st.error(f"No se pudo borrar: {e}")
+
+        st.divider()
+
+        # -------------------------------------------------------------------
+        # B) BÚSQUEDA: usar un funcionario de la galería O fotos del momento
+        # -------------------------------------------------------------------
+        st.markdown("#### 🔎 Búsqueda")
+        origen = st.radio("Fuente de las caras", ["De la galería", "Subir fotos ahora"],
+                          horizontal=True, key="fac_origen")
+        nombre_persona = ""
+        fotos = None
+        if origen == "De la galería":
+            _nombres_g = [p["nombre"] for p in reconocimiento_fac.listar_personas()]
+            if _nombres_g:
+                nombre_persona = st.selectbox("Funcionario a buscar", _nombres_g, key="fac_sel_persona")
+            else:
+                st.warning("La galería está vacía: registra un funcionario arriba o elige 'Subir fotos ahora'.")
+        else:
+            nombre_persona = st.text_input("👤 Nombre (para rotular clips/registro)", "", key="fac_bus_nombre")
+            fotos = st.file_uploader(
+                "📷 Fotos de referencia (3-5, cara visible)",
+                type=["jpg", "jpeg", "png", "webp", "bmp"],
+                accept_multiple_files=True, key="fac_fotos")
+
+        p1, p2, p3, p4 = st.columns(4)
+        umbral = p1.slider("Similitud mínima", 0.30, 0.70, float(reconocimiento_fac.UMBRAL_SIM), 0.01)
+        paso = p2.slider("Muestrear cada (s)", 1.0, 15.0, 10.0, 1.0,
+                         help="Los funcionarios hablan mucho: cada 10 s basta y es ~4× más rápido.")
+        pad = p3.slider("Holgura clip ±(s)", 0.0, 15.0, float(reconocimiento_fac.PAD_SEG), 1.0)
+        with p4:
+            con_ocr = st.toggle("OCR rótillo", value=True)
+            cortar = st.toggle("Recortar clips", value=True)
+
+        # --- Selección de videos (solo lectura de CARPETA_VIDEOS) ---
+        try:
+            _exts = (".mp4", ".mov", ".mkv", ".avi", ".m4v", ".ts")
+            _todos = sorted([f for f in os.listdir(CARPETA_VIDEOS)
+                             if f.lower().endswith(_exts)]) if os.path.isdir(CARPETA_VIDEOS) else []
+        except Exception as e:
+            _todos = []
+            st.error(f"No se pudo listar la carpeta de videos: {e}")
+        _hoy = datetime.now().strftime("%Y-%m-%d")
+        _de_hoy = [f for f in _todos if _hoy in f]
+
+        alcance = st.radio("Videos a buscar",
+                           ["Solo los de hoy", "Elegir manualmente", "Todos (lento)"],
+                           horizontal=True)
+        if alcance == "Solo los de hoy":
+            sel = _de_hoy
+        elif alcance == "Elegir manualmente":
+            sel = st.multiselect("Selecciona videos", _todos, default=_de_hoy[:10],
+                                 placeholder="Escribe para filtrar…")
+        else:
+            sel = _todos
+        max_v = st.slider("Máximo de videos por búsqueda", 1, 200, 20,
+                          help="Cada video ~40-50s en esta CPU. Limita para no tardar horas.")
+        sel = sel[:max_v]
+        st.info(f"🎯 {len(sel)} video(s) a analizar · carpeta: `{CARPETA_VIDEOS}`")
+
+        if st.button("🔎 Buscar en los videos seleccionados", type="primary", key="fac_buscar"):
+            _ref_error = None
+            ref = None
+            if origen == "De la galería":
+                if not nombre_persona:
+                    _ref_error = "Selecciona un funcionario de la galería."
+                else:
+                    with st.spinner("Cargando caras guardadas…"):
+                        ref = reconocimiento_fac.cargar_embeddings(nombre_persona)
+                    if ref is None:
+                        _ref_error = f"No hay caras guardadas para '{nombre_persona}'."
+            else:
+                if not fotos:
+                    _ref_error = "Sube al menos una foto del funcionario."
+                else:
+                    _log = lambda m: log_info(m, "facial") if m else None
+                    with st.spinner("Inscribiendo fotos de referencia…"):
+                        ref = reconocimiento_fac.inscribir_de_fotos([f.getvalue() for f in fotos], log=_log)
+                    if ref is None:
+                        _ref_error = "Ninguna foto tiene una cara detectable. Prueba con fotos más claras/frontales."
+            if _ref_error:
+                st.warning(_ref_error)
+            elif not sel:
+                st.warning("No hay videos seleccionados (ajusta el alcance o sube videos).")
+            else:
+                st.caption(f"✅ {int(len(ref))} cara(s) de referencia listas ({'galería' if origen == 'De la galería' else 'fotos'}).")
+                ff = _ruta_ejecutable_ffmpeg()
+                if cortar and not ff:
+                    st.warning("ffmpeg no encontrado: no se recortarán clips.")
+                barra = st.progress(0.0, text="Buscando…")
+                todos_hits = []
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                safe_persona = "".join(c for c in (nombre_persona or "persona")
+                                       if c.isalnum() or c in (' ', '-', '_')).strip().replace(' ', '_')[:40]
+                dir_fac = os.path.join(CARPETA_PROCESADOS, f"c_fac_{safe_persona}_{stamp}")
+
+                for vi, vname in enumerate(sel, 1):
+                    vpath = os.path.join(CARPETA_VIDEOS, vname)
+                    barra.progress(min(1.0, (vi - 1) / len(sel)),
+                                   text=f"[{vi}/{len(sel)}] {vname[:48]}")
+                    try:
+                        res = reconocimiento_fac.buscar_persona_en_video(
+                            vpath, ref, umbral=umbral, paso_seg=paso, pad=pad,
+                            con_ocr=con_ocr)
+                    except Exception as e:
+                        log_warning(f"facial {vname}: {e}", "facial")
+                        continue
+                    vs = res.get("ventanas") or []
+                    if not vs:
+                        continue
+                    if cortar and ff:
+                        os.makedirs(dir_fac, exist_ok=True)
+                    for w in vs:
+                        clip_rel = None
+                        if cortar and ff:
+                            ini_i = int(w["inicio"]); fin_i = int(w["fin"])
+                            cname = f"{ini_i//60:02d}m{ini_i%60:02d}s_sim{w['sim_max']:.2f}.mp4"
+                            cdest = os.path.join(dir_fac, cname)
+                            if _cortar_segmento_facial(vpath, w["inicio"], w["fin"], cdest, ff):
+                                clip_rel = cdest
+                        ocr_txt = " | ".join(w.get("ocr") or [])
+                        hit = {"video": vname, "inicio": w["inicio"], "fin": w["fin"],
+                               "sim": w["sim_max"], "ocr": ocr_txt, "clip": clip_rel}
+                        todos_hits.append(hit)
+                        try:
+                            _append_analisishoy_jsonl(
+                                vname, f"persona:{nombre_persona or 'foto'}",
+                                contexto_termino=ocr_txt[:800],
+                                resumen_ejecutivo=(f"Aparición facial {w['inicio']:.0f}-{w['fin']:.0f}s "
+                                                   f"sim={w['sim_max']:.2f}"),
+                                transcripcion_completa=ocr_txt,
+                                info_medio=os.path.splitext(vname)[0], tipo_archivo="Aparición facial",
+                                deteccion="facial", persona=nombre_persona, similitud=w["sim_max"],
+                                ventana=[w["inicio"], w["fin"]], ocr_rotulo=(w.get("ocr") or []))
+                        except Exception as e:
+                            log_warning(f"facial jsonl: {e}", "facial")
+                barra.progress(1.0, text="Completado")
+
+                if todos_hits:
+                    st.success(f"✅ {len(todos_hits)} aparición(es) en "
+                               f"{len(set(h['video'] for h in todos_hits))} video(s).")
+                    import pandas as _pd
+                    df = _pd.DataFrame([{"video": h["video"], "inicio": h["inicio"],
+                                         "fin": h["fin"], "sim": h["sim"],
+                                         "rótillo": (h["ocr"][:60] if h["ocr"] else ""),
+                                         "clip": os.path.basename(h["clip"]) if h["clip"] else ""}
+                                        for h in todos_hits])
+                    st.dataframe(df, use_container_width=True, hide_index=True)
+                    if cortar and ff and os.path.isdir(dir_fac):
+                        st.caption(f"📂 Clips en: `{dir_fac}`")
+                    for h in todos_hits[:10]:
+                        with st.expander(f"🎬 {h['video']} · {h['inicio']:.0f}-{h['fin']:.0f}s · sim {h['sim']:.2f}"):
+                            if h["ocr"]:
+                                st.caption("📝 Rótillo: " + h["ocr"])
+                            if h["clip"] and os.path.exists(h["clip"]):
+                                st.video(h["clip"])
+                                with open(h["clip"], "rb") as _cf:
+                                    st.download_button("⬇️ Descargar clip", _cf.read(),
+                                                       file_name=os.path.basename(h["clip"]),
+                                                       mime="video/mp4",
+                                                       key=f"dl_{h['clip']}")
+                else:
+                    st.info("No se encontró a la persona en los videos analizados "
+                            "(prueba a bajar la similitud o revisa las fotos).")
 
 # === MAIN EXECUTION BLOCK ===
 if __name__ == "__main__":
